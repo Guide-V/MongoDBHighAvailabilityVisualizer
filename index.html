@@ -20,9 +20,21 @@
 <body>
 
   <h1>MongoDB High Availability Visualizer</h1>
-  <p class="tagline">Click a node to simulate failure. Toggle regions to simulate an outage.</p>
+  <p class="tagline">Pick a story, then fail a node or a region.</p>
 
   <div class="controls">
+    <div class="control-group" aria-label="Guided stories">
+      <div class="control-subgroup story-controls">
+        <span>Story:</span>
+        <button type="button" data-scenario="az" title="3 nodes in one region, across availability zones">Survive an AZ</button>
+        <button type="button" data-scenario="two-region" title="5 nodes. The majority sits in Region 1.">Two-region design</button>
+        <button type="button" data-scenario="read-node" title="3 voting members in Region 1, plus a non-voting read node in Region 2">Remote read node</button>
+        <button type="button" data-scenario="psa" title="One data member in each region, plus an arbiter in a witness site">Two regions + arbiter</button>
+        <button type="button" data-scenario="region" title="5 nodes across 3 regions: 2, 2, and 1">Survive a region</button>
+        <button type="button" data-scenario="bad-write" title="Survive a region, plus a delayed member and a backup. Then corrupt the data.">Bad write</button>
+        <button type="button" data-scenario="upgrade" title="3 nodes, one zone each. Roll binaries, then flip FCV.">Rolling upgrade</button>
+      </div>
+    </div>
     <div class="control-group" aria-label="Configure cluster">
       <div class="control-subgroup">
         <span>Replica Set:</span>
@@ -62,6 +74,19 @@
         <button class="region-toggle" data-region="2">Region 2: Available</button>
         <button class="region-toggle hidden" data-region="3">Region 3: Available</button>
       </div>
+      <div id="corrupt-controls" class="control-subgroup hidden">
+        <span>Simulate Bad Write:</span>
+        <button type="button" id="corrupt-btn" aria-pressed="false">Corrupt data</button>
+      </div>
+    </div>
+
+    <div id="upgrade-group" class="control-group hidden" aria-label="Rolling upgrade">
+      <div class="control-subgroup">
+        <span>Rolling Upgrade:</span>
+        <button type="button" id="upgrade-play-btn">Play</button>
+        <button type="button" id="upgrade-next-btn">Next step</button>
+        <span id="upgrade-step" class="upgrade-step"></span>
+      </div>
     </div>
 
     <div class="control-group" aria-label="Reset and display options">
@@ -87,7 +112,44 @@
     <div id="visualization-container"></div>
   </div>
 
-  <p id="status-text">Status: Primary Accepting Writes</p>
+  <p id="status-text" data-phase="writable">Status: Primary accepting writes</p>
+
+  <section id="insight" class="insight" aria-live="polite" aria-label="Availability decision">
+    <dl class="insight-grid">
+      <div>
+        <dt>Quorum</dt>
+        <dd id="insight-quorum"></dd>
+      </div>
+      <div>
+        <dt>Writes</dt>
+        <dd id="insight-writes"></dd>
+      </div>
+      <div>
+        <dt>Reads</dt>
+        <dd id="insight-reads"></dd>
+      </div>
+      <div>
+        <dt>Infra</dt>
+        <dd id="insight-infra"></dd>
+      </div>
+      <div>
+        <dt>Architect</dt>
+        <dd id="insight-architect"></dd>
+      </div>
+      <div class="insight-compare">
+        <dt>Objective</dt>
+        <dd id="insight-objective"></dd>
+      </div>
+      <div>
+        <dt>RPO / RTO</dt>
+        <dd id="insight-rpo-rto"></dd>
+      </div>
+      <div>
+        <dt>Who acts</dt>
+        <dd id="insight-actor"></dd>
+      </div>
+    </dl>
+  </section>
 
   <footer>
     <div class="theme-toggle" id="themeToggle" role="group" aria-label="Color theme">
@@ -124,6 +186,7 @@
     </div>
   </footer>
 
+  <script src="ha-model.js"></script>
   <script>
     // --- DOM Elements & Constants ---
     const vizWrapper = document.getElementById('visualization-wrapper');
@@ -143,6 +206,37 @@
     const region3GoldStar = document.getElementById('region-3-gold-star');
     const replicationFlowToggle = document.getElementById('replication-flow-toggle');
     const themeToggle = document.getElementById('themeToggle');
+    const scenarioButtons = document.querySelectorAll('[data-scenario]');
+    const insightQuorum = document.getElementById('insight-quorum');
+    const insightWrites = document.getElementById('insight-writes');
+    const insightReads = document.getElementById('insight-reads');
+    const insightInfra = document.getElementById('insight-infra');
+    const insightArchitect = document.getElementById('insight-architect');
+    const insightObjective = document.getElementById('insight-objective');
+    const insightRpoRto = document.getElementById('insight-rpo-rto');
+    const insightActor = document.getElementById('insight-actor');
+    const corruptControls = document.getElementById('corrupt-controls');
+    const corruptBtn = document.getElementById('corrupt-btn');
+    const upgradeGroup = document.getElementById('upgrade-group');
+    const upgradePlayBtn = document.getElementById('upgrade-play-btn');
+    const upgradeNextBtn = document.getElementById('upgrade-next-btn');
+    const upgradeStepText = document.getElementById('upgrade-step');
+    const {
+      assignMembers,
+      assignZones,
+      brief,
+      damagedIndices,
+      isElectable,
+      isVoting,
+      holdsData,
+      majority,
+      manualNodeCount,
+      matchingScenario,
+      upgradeSteps,
+      SCENARIOS,
+      DELAY_LABEL,
+    } = HaModel;
+    const UPGRADE_STEP_MS = 1600;
     const THEME_STORAGE_KEY = 'theme-preference';
 
     const COLORS = {
@@ -167,39 +261,29 @@
       failedIndices: new Set(),
       regionMode: 'single', // 'single' or 'multi'
       regionCount: 2, // 2 or 3
+      layout: 'data', // 'data' | 'psa' | 'read-node' | 'bad-write' | 'upgrade'
+      members: [], // { region, kind: 'data' | 'arbiter' | 'readonly' | 'delayed' }
+      corrupted: false,
+      upgrade: null, // { steps, index } while the rolling upgrade story is active
       nodeRegions: [], // Array of region numbers for each node
       regionStatus: {1: true, 2: true, 3: true}, // true = available, false = outage
       showReplicationFlows: false,
     };
 
+    let upgradeTimer = null;
     let resizeRaf = null;
     let lastObservedSize = { width: 0, height: 0 };
     let flowAnimationId = null;
     const flowLinesToAnimate = [];
     const FLOW_DASH_CYCLE = 18;
     const FLOW_ANIMATION_MS = 1100;
-
-    /**
-     * Assigns nodes to regions based on node count and region count.
-     * @param {number} numNodes
-     * @returns {number[]} Array of region numbers for each node (1-based)
-     */
-    function assignRegions(numNodes) {
-      if (appState.regionMode === 'single') {
-        return Array(numNodes).fill(1);
-      }
-      if (appState.regionCount === 2) {
-        if (numNodes === 3) return [1, 1, 2];
-        if (numNodes === 5) return [1, 1, 1, 2, 2];
-        if (numNodes === 7) return [1, 1, 1, 1, 2, 2, 2];
-      } else {
-        if (numNodes === 3) return [1, 2, 3];
-        if (numNodes === 5) return [1, 1, 2, 2, 3];
-        if (numNodes === 7) return [1, 1, 1, 2, 2, 3, 3];
-      }
-      // fallback: single region
-      return Array(numNodes).fill(1);
-    }
+    const FLOW_EDGE_OVERLAP = 1;
+    const FLOW_CLEARANCE = 4;
+    const FLOW_SAMPLES = 32;
+    const FLOW_HOP_MIN = 20;
+    const FLOW_HOP_RATIO = 0.14;
+    const FLOW_VIA_GAPS = [10, 18, 26];
+    const FLOW_BENDS = [0.2, 0.35, 0.5, 0.65];
 
     function getNodeExtents(nodeEl) {
       const nodeRect = nodeEl.getBoundingClientRect();
@@ -311,28 +395,100 @@
       };
     }
 
+    function quadPoint(curve, t) {
+      const u = 1 - t;
+      return {
+        x: u * u * curve.start.x + 2 * u * t * curve.control.x + t * t * curve.end.x,
+        y: u * u * curve.start.y + 2 * u * t * curve.control.y + t * t * curve.end.y,
+      };
+    }
+
     /**
-     * Computes replication-flow endpoints from icon edges so arrows touch node icons.
+     * Icons are tested as ellipses: the database icon's corners are transparent,
+     * so an arrow clipping a corner does not read as touching the member.
      */
-    function getReplicationFlowLine(primaryNode, secondaryNode) {
-      const primaryIcon = getIconRect(primaryNode);
-      const secondaryIcon = getIconRect(secondaryNode);
-      const edgeOverlap = 1;
+    function curveHitsIcon(curve, icon) {
+      return Array.from({ length: FLOW_SAMPLES - 1 }, (_, i) => quadPoint(curve, (i + 1) / FLOW_SAMPLES))
+        .some((point) =>
+          ((point.x - icon.centerX) / (icon.halfWidth + FLOW_CLEARANCE)) ** 2 +
+          ((point.y - icon.centerY) / (icon.halfHeight + FLOW_CLEARANCE)) ** 2 < 1
+        );
+    }
 
-      const start = getIconEdgePoint(
-        primaryIcon,
-        secondaryIcon.centerX,
-        secondaryIcon.centerY,
-        edgeOverlap
-      );
-      const end = getIconEdgePoint(
-        secondaryIcon,
-        primaryIcon.centerX,
-        primaryIcon.centerY,
-        edgeOverlap
-      );
+    function isClearOf(obstacles) {
+      return (curve) => !obstacles.some((icon) => curveHitsIcon(curve, icon));
+    }
 
-      return { x1: start.x, y1: start.y, x2: end.x, y2: end.y };
+    function curveToward(from, to, control) {
+      return {
+        start: getIconEdgePoint(from, control.x, control.y, FLOW_EDGE_OVERLAP),
+        control,
+        end: getIconEdgePoint(to, control.x, control.y, FLOW_EDGE_OVERLAP),
+      };
+    }
+
+    /**
+     * Same-row arc from the top of one icon to the top of another, so it hops
+     * over the members between them instead of running through them.
+     */
+    function hopOver(from, to) {
+      const start = { x: from.centerX, y: from.centerY - from.halfHeight };
+      const end = { x: to.centerX, y: to.centerY - to.halfHeight };
+      const lift = Math.max(FLOW_HOP_MIN, Math.abs(end.x - start.x) * FLOW_HOP_RATIO);
+      return { start, control: { x: (start.x + end.x) / 2, y: Math.min(start.y, end.y) - lift }, end };
+    }
+
+    /**
+     * Arcs that pass just beside each blocking icon, closest detour first.
+     */
+    function viaCandidates(from, to, blockers) {
+      const mid = { x: (from.centerX + to.centerX) / 2, y: (from.centerY + to.centerY) / 2 };
+      return blockers.flatMap((icon) => FLOW_VIA_GAPS.flatMap((gap) => [1, -1].map((side) => {
+        const via = { x: icon.centerX + side * (icon.halfWidth + gap), y: icon.centerY };
+        return curveToward(from, to, { x: 2 * via.x - mid.x, y: 2 * via.y - mid.y });
+      })));
+    }
+
+    /**
+     * Arcs bowed off the straight line, smallest bend first, trying the upper
+     * (or left, when vertical) side before the other.
+     */
+    function bowCandidates(from, to) {
+      const dx = to.centerX - from.centerX;
+      const dy = to.centerY - from.centerY;
+      const length = Math.hypot(dx, dy) || 1;
+      const sign = dx < 0 || (dx === 0 && dy > 0) ? -1 : 1;
+      const normal = { x: (dy / length) * sign, y: (-dx / length) * sign };
+      const mid = { x: (from.centerX + to.centerX) / 2, y: (from.centerY + to.centerY) / 2 };
+      return FLOW_BENDS.flatMap((bend) => [1, -1].map((side) => curveToward(from, to, {
+        x: mid.x + normal.x * bend * length * side,
+        y: mid.y + normal.y * bend * length * side,
+      })));
+    }
+
+    /**
+     * SVG path from the primary icon to a secondary icon. A straight arrow that
+     * would pass through another member reads as chained replication, so the
+     * first candidate that clears every other icon wins.
+     */
+    function getReplicationFlowPath(primaryNode, secondaryNode) {
+      const from = getIconRect(primaryNode);
+      const to = getIconRect(secondaryNode);
+      const obstacles = [...vizContainer.querySelectorAll('.node')]
+        .filter((nodeEl) => nodeEl !== primaryNode && nodeEl !== secondaryNode)
+        .map(getIconRect);
+      const mid = { x: (from.centerX + to.centerX) / 2, y: (from.centerY + to.centerY) / 2 };
+      const straight = curveToward(from, to, mid);
+      const blockers = obstacles.filter((icon) => curveHitsIcon(straight, icon));
+      const sameRow = Math.abs(from.centerY - to.centerY) < from.halfHeight;
+      const candidates = [
+        straight,
+        ...(sameRow ? [hopOver(from, to)] : []),
+        ...viaCandidates(from, to, blockers),
+        ...bowCandidates(from, to),
+      ];
+      const { start, control, end } = candidates.find(isClearOf(obstacles)) ?? straight;
+      return `M ${start.x} ${start.y} Q ${control.x} ${control.y} ${end.x} ${end.y}`;
     }
 
     function stopFlowAnimation() {
@@ -418,8 +574,7 @@
 
       const primaryIndex = appState.primaryIndex;
       const failedCount = appState.failedIndices.size;
-      const majority = Math.floor(appState.totalNodes / 2) + 1;
-      const hasWritablePrimary = primaryIndex !== -1 && failedCount < majority;
+      const hasWritablePrimary = primaryIndex !== -1 && votingUpCount() >= majority(votingTotalCount());
 
       if (!hasWritablePrimary || appState.failedIndices.has(primaryIndex)) return;
 
@@ -429,19 +584,14 @@
       const shouldAnimate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
       for (let i = 0; i < appState.totalNodes; i++) {
-        if (i === primaryIndex || appState.failedIndices.has(i)) continue;
+        if (i === primaryIndex || appState.failedIndices.has(i) || !memberHoldsData(i)) continue;
 
         const secondaryNode = vizContainer.querySelector(`.node[data-id='${i}']`);
         if (!secondaryNode) continue;
 
-        const line = getReplicationFlowLine(primaryNode, secondaryNode);
-
-        const flowLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        const flowLine = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         flowLine.classList.add('replication-flow');
-        flowLine.setAttribute('x1', line.x1);
-        flowLine.setAttribute('y1', line.y1);
-        flowLine.setAttribute('x2', line.x2);
-        flowLine.setAttribute('y2', line.y2);
+        flowLine.setAttribute('d', getReplicationFlowPath(primaryNode, secondaryNode));
         flowLine.setAttribute('stroke', 'var(--secondary-green)');
         flowLine.setAttribute('stroke-width', '2.5');
         flowLine.setAttribute('stroke-linecap', 'round');
@@ -505,6 +655,102 @@
       requestAnimationFrame(() => updateReplicationFlows());
     }
 
+    function memberAt(index) {
+      return appState.members[index] || { region: 1, kind: 'data' };
+    }
+
+    function isElectableMember(index) {
+      return isElectable(memberAt(index));
+    }
+
+    function memberHoldsData(index) {
+      return holdsData(memberAt(index));
+    }
+
+    function votingTotalCount() {
+      return appState.members.filter(isVoting).length;
+    }
+
+    function votingUpCount() {
+      return appState.members.filter((member, index) => isVoting(member) && !appState.failedIndices.has(index)).length;
+    }
+
+    function siteLabel(region) {
+      const inRegion = appState.members.filter((member) => member.region === region);
+      if (inRegion.length > 0 && inRegion.every((member) => member.kind === 'arbiter')) {
+        return 'Witness';
+      }
+      return `Region ${region}`;
+    }
+
+    function currentUpgradeStep() {
+      return appState.upgrade ? appState.upgrade.steps[appState.upgrade.index] : null;
+    }
+
+    function roleLabel(index, isPrimary) {
+      const kind = memberAt(index).kind;
+      if (kind === 'arbiter') return { text: 'Arbiter', className: 'arbiter', note: 'votes, no data' };
+      if (kind === 'readonly') return { text: 'Read node', className: 'nonvoting', note: 'no vote, priority 0' };
+      if (kind === 'delayed') return { text: `Delayed ${DELAY_LABEL}`, className: 'nonvoting', note: 'no vote, hidden' };
+      return isPrimary
+        ? { text: 'Primary', className: 'primary', note: '' }
+        : { text: 'Secondary', className: 'secondary', note: '' };
+    }
+
+    function memberMarkup(index, isPrimary) {
+      const role = roleLabel(index, isPrimary);
+      const step = currentUpgradeStep();
+      const versionBadge = step ? `<span class="version-badge">${step.versions[index]}</span>` : '';
+      const note = role.note ? `<span class="sublabel">${role.note}</span>` : '';
+      const zone = appState.regionMode === 'single'
+        ? `<span class="region-label">Zone ${assignZones(appState.totalNodes)[index]}</span>`
+        : '';
+
+      if (memberAt(index).kind === 'arbiter') {
+        return `
+          <div class="icon-container">
+            <span class="arbiter-mark" aria-hidden="true">A</span>
+            ${failureXSVG}
+          </div>
+          <p class="label arbiter">Arbiter</p>
+          ${note}
+        `;
+      }
+      return `
+        <div class="icon-container">
+          <img src="img/mdb-database.png" alt="MongoDB Database Icon" class="db-icon db-icon--light" />
+          <img src="img/mdb-database-dark.png" alt="" class="db-icon db-icon--dark" aria-hidden="true" />
+          <span class="damage-mark" aria-hidden="true">!</span>
+          ${versionBadge}
+          ${failureXSVG}
+        </div>
+        <p class="label ${role.className}">${role.text}</p>
+        ${note}
+        ${zone}
+      `;
+    }
+
+    function backupMarkup() {
+      return `
+        <div class="icon-container">
+          <svg class="backup-icon" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <rect x="6" y="10" width="36" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="2.5"/>
+            <rect x="9" y="18" width="30" height="22" rx="2" fill="none" stroke="currentColor" stroke-width="2.5"/>
+            <path d="M19 26h10" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <p class="label nonvoting">PITR backup</p>
+        <span class="sublabel">outside the set</span>
+      `;
+    }
+
+    function nodeClassName(index, inRow) {
+      const classes = ['node'];
+      if (inRow) classes.push('node--in-row');
+      if (memberAt(index).kind === 'arbiter') classes.push('node--arbiter');
+      return classes.join(' ');
+    }
+
     /**
      * Clears and generates the node visualization in a circle or grid.
      * @param {number} numNodes The number of nodes to create (3, 5, or 7).
@@ -513,10 +759,23 @@
       // 1. Reset state and UI
       lastObservedSize = { width: 0, height: 0 };
       vizContainer.innerHTML = '';
-      appState.totalNodes = numNodes;
+      stopUpgradePlayback();
+      appState.members = assignMembers(numNodes, appState.regionMode, appState.regionCount, appState.layout);
+      appState.totalNodes = appState.members.length;
       appState.primaryIndex = 0;
       appState.failedIndices = new Set();
-      appState.nodeRegions = assignRegions(numNodes);
+      appState.corrupted = false;
+      appState.upgrade = appState.layout === 'upgrade'
+        ? { steps: upgradeSteps(appState.members, 0), index: 0 }
+        : null;
+      appState.nodeRegions = appState.members.map((member) => member.region);
+      numNodes = appState.totalNodes;
+      corruptControls.classList.toggle('hidden', appState.layout !== 'bad-write');
+      corruptBtn.textContent = 'Corrupt data';
+      corruptBtn.setAttribute('aria-pressed', 'false');
+      corruptBtn.classList.remove('outage');
+      upgradeGroup.classList.toggle('hidden', !appState.upgrade);
+      vizContainer.classList.toggle('locked', Boolean(appState.upgrade));
 
       // Reset region status if switching to single region
       if (appState.regionMode === 'single') {
@@ -528,7 +787,7 @@
         regionToggleBtn3.classList.toggle('hidden', appState.regionCount === 2);
         [regionToggleBtn1, regionToggleBtn2, regionToggleBtn3].forEach((btn, idx) => {
           if (appState.regionCount === 2 && idx === 2) return;
-          btn.textContent = `Region ${btn.dataset.region}: Available`;
+          btn.textContent = `${siteLabel(Number(btn.dataset.region))}: Available`;
           btn.classList.remove('outage');
         });
       }
@@ -544,22 +803,11 @@
           const isPrimary = (i === appState.primaryIndex);
 
           const nodeEl = document.createElement('div');
-          nodeEl.className = 'node';
+          nodeEl.className = nodeClassName(i, false);
           nodeEl.dataset.id = i;
           nodeEl.dataset.region = appState.nodeRegions[i];
 
-          // Add icons and label
-          nodeEl.innerHTML = `
-            <div class="icon-container">
-              <img src="img/mdb-database.png" alt="MongoDB Database Icon" class="db-icon db-icon--light" />
-              <img src="img/mdb-database-dark.png" alt="" class="db-icon db-icon--dark" aria-hidden="true" />
-              ${failureXSVG}
-            </div>
-            <p class="label ${isPrimary ? 'primary' : 'secondary'}">
-              ${isPrimary ? 'Primary' : 'Secondary'}
-            </p>
-            ${appState.regionMode === 'multi' ? `<span class="region-label">Region ${appState.nodeRegions[i]}</span>` : ''}
-          `;
+          nodeEl.innerHTML = memberMarkup(i, isPrimary);
 
           // Add click listener
           nodeEl.addEventListener('click', handleNodeClick);
@@ -588,7 +836,7 @@
           row.className = 'region-row';
 
           const regionLabel = document.createElement('span');
-          regionLabel.textContent = `Region ${region}`;
+          regionLabel.textContent = siteLabel(region);
           regionLabel.className = 'region-row-label';
           row.appendChild(regionLabel);
 
@@ -598,20 +846,10 @@
           nodeIndices.forEach(i => {
             const isPrimary = (i === appState.primaryIndex);
             const nodeEl = document.createElement('div');
-            nodeEl.className = 'node node--in-row';
+            nodeEl.className = nodeClassName(i, true);
             nodeEl.dataset.id = i;
             nodeEl.dataset.region = region;
-
-            nodeEl.innerHTML = `
-              <div class="icon-container">
-                <img src="img/mdb-database.png" alt="MongoDB Database Icon" class="db-icon db-icon--light" />
-                <img src="img/mdb-database-dark.png" alt="" class="db-icon db-icon--dark" aria-hidden="true" />
-                ${failureXSVG}
-              </div>
-              <p class="label ${isPrimary ? 'primary' : 'secondary'}">
-                ${isPrimary ? 'Primary' : 'Secondary'}
-              </p>
-            `;
+            nodeEl.innerHTML = memberMarkup(i, isPrimary);
 
             nodeEl.addEventListener('click', handleNodeClick);
             nodesWrapper.appendChild(nodeEl);
@@ -658,13 +896,46 @@
           const row3 = createRegionRow(3, regionNodes[3]);
           vizContainer.appendChild(row3);
         }
+
+        if (appState.layout === 'bad-write') {
+          const divider = document.createElement('div');
+          divider.className = 'dotted-divider-row';
+          divider.innerHTML = '<div class="dotted-divider"></div>';
+          vizContainer.appendChild(divider);
+
+          const backupRow = document.createElement('div');
+          backupRow.className = 'region-row';
+          const backupLabel = document.createElement('span');
+          backupLabel.textContent = 'Backup';
+          backupLabel.className = 'region-row-label';
+          backupRow.appendChild(backupLabel);
+
+          const backupWrapper = document.createElement('div');
+          backupWrapper.className = 'region-row-nodes';
+          const backupEl = document.createElement('div');
+          backupEl.className = 'node node--in-row node--backup';
+          backupEl.id = 'backup-node';
+          backupEl.innerHTML = backupMarkup();
+          backupWrapper.appendChild(backupEl);
+          backupRow.appendChild(backupWrapper);
+
+          const backupSpacer = document.createElement('span');
+          backupSpacer.className = 'region-row-spacer';
+          backupRow.appendChild(backupSpacer);
+          vizContainer.appendChild(backupRow);
+        }
       }
 
       // 4. Update UI elements
       updateButtonStyles(numNodes);
       updateRegionModeStyles();
+      updateScenarioStyles();
       updateReplicationFlowToggle();
-      updateStatus();
+      if (appState.upgrade) {
+        applyUpgradeStep(0);
+      } else {
+        updateStatus();
+      }
       requestAnimationFrame(() => updateReplicationFlows());
     }
 
@@ -673,6 +944,7 @@
      * @param {MouseEvent} event The click event.
      */
     function handleNodeClick(event) {
+      if (appState.upgrade) return;
       const nodeEl = event.currentTarget;
       const nodeId = parseInt(nodeEl.dataset.id, 10);
 
@@ -699,12 +971,12 @@
         if (allFailed) {
           // Mark region as outage
           appState.regionStatus[region] = false;
-          regionBtn.textContent = `Region ${region}: Outage`;
+          regionBtn.textContent = `${siteLabel(region)}: Outage`;
           regionBtn.classList.add('outage');
         } else {
           // Mark region as available
           appState.regionStatus[region] = true;
-          regionBtn.textContent = `Region ${region}: Available`;
+          regionBtn.textContent = `${siteLabel(region)}: Available`;
           regionBtn.classList.remove('outage');
         }
       }
@@ -749,10 +1021,10 @@
 
       // Update button UI
       if (appState.regionStatus[region]) {
-        btn.textContent = `Region ${region}: Available`;
+        btn.textContent = `${siteLabel(region)}: Available`;
         btn.classList.remove('outage');
       } else {
-        btn.textContent = `Region ${region}: Outage`;
+        btn.textContent = `${siteLabel(region)}: Outage`;
         btn.classList.add('outage');
       }
 
@@ -804,8 +1076,18 @@
       const mode = btn.id === 'multi-region-btn' ? 'multi' : 'single';
       if (appState.regionMode !== mode) {
         appState.regionMode = mode;
-        generateNodes(appState.totalNodes);
+        switchToManual();
       }
+    }
+
+    /**
+     * Leaves any story for a plain data-bearing set. Story extras (read node,
+     * delayed member, arbiter) are dropped, and the voting count is kept.
+     */
+    function switchToManual() {
+      const count = manualNodeCount(appState.members);
+      appState.layout = 'data';
+      generateNodes(count);
     }
 
     /**
@@ -814,12 +1096,10 @@
      * then Region 2, then Region 3.
      */
     function electNewPrimary() {
-      const failedCount = appState.failedIndices.size;
-      const total = appState.totalNodes;
-      const majority = Math.floor(total / 2) + 1;
+      if (appState.upgrade) return;
 
-      // If not enough nodes for majority, no primary should be assigned
-      if (total - failedCount < majority) {
+      // If not enough voting members for majority, no primary should be assigned
+      if (votingUpCount() < majority(votingTotalCount())) {
         updatePrimaryNode(-1);
         return;
       }
@@ -830,7 +1110,8 @@
           for (let i = 0; i < appState.totalNodes; i++) {
             if (
               appState.nodeRegions[i] === region &&
-              !appState.failedIndices.has(i)
+              !appState.failedIndices.has(i) &&
+              isElectableMember(i)
             ) {
               updatePrimaryNode(i);
               return;
@@ -843,7 +1124,7 @@
         // Start searching from the node to the right of the failed primary
         for (let i = 1; i < appState.totalNodes; i++) {
           const potentialNewPrimaryIndex = (appState.primaryIndex + i) % appState.totalNodes;
-          if (!appState.failedIndices.has(potentialNewPrimaryIndex)) {
+          if (!appState.failedIndices.has(potentialNewPrimaryIndex) && isElectableMember(potentialNewPrimaryIndex)) {
             updatePrimaryNode(potentialNewPrimaryIndex);
             return;
           }
@@ -888,42 +1169,131 @@
      * Updates the status text based on cluster quorum.
      * Also demotes the primary to secondary if we lose majority (read-only).
      */
-    function updateStatus() {
-      const failedCount = appState.failedIndices.size;
-      const total = appState.totalNodes;
-      const majority = Math.floor(total / 2) + 1;
+    function currentState() {
+      return {
+        totalNodes: appState.totalNodes,
+        regionMode: appState.regionMode,
+        regionCount: appState.regionCount,
+        nodeRegions: appState.nodeRegions,
+        members: appState.members,
+        layout: appState.layout,
+        corrupted: appState.corrupted,
+        upgrade: appState.upgrade,
+        failedIndices: appState.failedIndices,
+      };
+    }
 
-      if (failedCount === total) {
-        statusText.innerHTML = 'Status: <span style="color:' + COLORS.FAILURE + '">Cluster Offline ❌</span>';
-      } else if (failedCount >= majority || appState.primaryIndex === -1) {
-        // Demote the primary visually if we lose majority but still have a primaryIndex set
-        if (appState.primaryIndex !== -1) {
-          const primaryNode = vizContainer.querySelector(`.node[data-id='${appState.primaryIndex}']`);
-          if (primaryNode) {
-            const label = primaryNode.querySelector('.label');
-            if (label && label.textContent === 'Primary') {
-              label.textContent = 'Secondary';
-              label.classList.remove('primary');
-              label.classList.add('secondary');
-            }
-          }
+    function setLabel(label, text, className) {
+      label.textContent = text;
+      label.classList.remove('primary', 'secondary');
+      label.classList.add(className);
+    }
+
+    function updateStatus() {
+      const decision = brief(currentState());
+      const hasPrimary = appState.primaryIndex !== -1
+        && ['writable', 'corrupted', 'majority-stalled'].includes(decision.phase);
+
+      if (appState.primaryIndex !== -1) {
+        const primaryNode = vizContainer.querySelector(`.node[data-id='${appState.primaryIndex}']`);
+        const label = primaryNode ? primaryNode.querySelector('.label') : null;
+        if (label && isElectableMember(appState.primaryIndex)) {
+          if (hasPrimary && label.textContent !== 'Primary') setLabel(label, 'Primary', 'primary');
+          if (!hasPrimary && label.textContent === 'Primary') setLabel(label, 'Secondary', 'secondary');
         }
-        statusText.innerHTML = 'Status: <span style="color:' + COLORS.FAILURE + '">Read-Only ⚠️</span>';
-      } else {
-        // If a primary exists, ensure it's visually marked as primary
-        if (appState.primaryIndex !== -1) {
-          const primaryNode = vizContainer.querySelector(`.node[data-id='${appState.primaryIndex}']`);
-          if (primaryNode) {
-            const label = primaryNode.querySelector('.label');
-            if (label && label.textContent !== 'Primary') {
-              label.textContent = 'Primary';
-              label.classList.remove('secondary');
-              label.classList.add('primary');
-            }
-          }
-        }
-        statusText.innerHTML = 'Status: <span style="color:' + COLORS.PRIMARY + '">Primary Accepting Writes</span>';
       }
+
+      const damaged = new Set(damagedIndices(currentState()));
+      vizContainer.querySelectorAll('.node[data-id]').forEach((nodeEl) => {
+        nodeEl.classList.toggle('damaged', damaged.has(parseInt(nodeEl.dataset.id, 10)));
+      });
+
+      statusText.textContent = 'Status: ' + decision.statusLabel;
+      statusText.dataset.phase = decision.phase;
+      insightQuorum.textContent = decision.quorum;
+      insightWrites.textContent = decision.writes;
+      insightReads.textContent = decision.reads;
+      insightInfra.textContent = decision.infra;
+      insightArchitect.textContent = decision.architect;
+      insightObjective.textContent = decision.objective;
+      insightRpoRto.textContent = decision.rpoRto;
+      insightActor.textContent = decision.actor;
+    }
+
+    function toggleCorruption() {
+      appState.corrupted = !appState.corrupted;
+      corruptBtn.textContent = appState.corrupted ? 'Undo corruption' : 'Corrupt data';
+      corruptBtn.setAttribute('aria-pressed', String(appState.corrupted));
+      corruptBtn.classList.toggle('outage', appState.corrupted);
+      updateStatus();
+    }
+
+    // --- Rolling upgrade playback ---
+
+    function stopUpgradePlayback() {
+      if (upgradeTimer !== null) {
+        clearInterval(upgradeTimer);
+        upgradeTimer = null;
+      }
+      upgradePlayBtn.textContent = 'Play';
+      upgradePlayBtn.setAttribute('aria-pressed', 'false');
+    }
+
+    function applyUpgradeStep(index) {
+      if (!appState.upgrade) return;
+      const steps = appState.upgrade.steps;
+      const bounded = Math.max(0, Math.min(index, steps.length - 1));
+      appState.upgrade = { steps, index: bounded };
+      const step = steps[bounded];
+
+      appState.failedIndices = new Set(step.down);
+      appState.primaryIndex = step.primaryIndex;
+
+      vizContainer.querySelectorAll('.node[data-id]').forEach((nodeEl) => {
+        const i = parseInt(nodeEl.dataset.id, 10);
+        nodeEl.classList.toggle('restarting', appState.failedIndices.has(i));
+        const badge = nodeEl.querySelector('.version-badge');
+        if (badge) {
+          badge.textContent = step.versions[i];
+          badge.classList.toggle('version-badge--new', step.versions[i] === HaModel.UPGRADE.to);
+        }
+        const label = nodeEl.querySelector('.label');
+        if (label && isElectableMember(i)) {
+          const isPrimary = i === step.primaryIndex;
+          setLabel(label, isPrimary ? 'Primary' : 'Secondary', isPrimary ? 'primary' : 'secondary');
+        }
+      });
+
+      upgradeStepText.textContent = `Step ${bounded + 1} of ${steps.length}. FCV ${step.fcv}`;
+      upgradeNextBtn.disabled = bounded === steps.length - 1;
+      updateStatus();
+      updateReplicationFlows();
+    }
+
+    function advanceUpgrade() {
+      if (!appState.upgrade) return;
+      const last = appState.upgrade.steps.length - 1;
+      if (appState.upgrade.index >= last) {
+        stopUpgradePlayback();
+        return;
+      }
+      applyUpgradeStep(appState.upgrade.index + 1);
+      if (appState.upgrade.index >= last) stopUpgradePlayback();
+    }
+
+    function toggleUpgradePlayback() {
+      if (!appState.upgrade) return;
+      if (upgradeTimer !== null) {
+        stopUpgradePlayback();
+        return;
+      }
+      if (appState.upgrade.index >= appState.upgrade.steps.length - 1) {
+        applyUpgradeStep(0);
+      }
+      upgradePlayBtn.textContent = 'Pause';
+      upgradePlayBtn.setAttribute('aria-pressed', 'true');
+      const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      upgradeTimer = setInterval(advanceUpgrade, reduceMotion ? UPGRADE_STEP_MS * 2 : UPGRADE_STEP_MS);
     }
     
     /**
@@ -942,6 +1312,20 @@
     /**
      * Updates the visual style of the region mode buttons.
      */
+    function updateScenarioStyles() {
+      const match = matchingScenario({
+        totalNodes: appState.totalNodes,
+        regionMode: appState.regionMode,
+        regionCount: appState.regionCount,
+        layout: appState.layout,
+      });
+      scenarioButtons.forEach((btn) => {
+        const isActive = Boolean(match && btn.dataset.scenario === match.id);
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      });
+    }
+
     function updateRegionModeStyles() {
       regionModeBtns.forEach(btn => {
         btn.classList.remove('active');
@@ -980,12 +1364,24 @@
     nodeButtons.forEach(button => {
       button.addEventListener('click', (e) => {
         const count = parseInt(e.target.id.split('-')[1], 10);
+        appState.layout = 'data';
         generateNodes(count);
       });
     });
 
     regionModeBtns.forEach(btn => {
       btn.addEventListener('click', handleRegionModeToggle);
+    });
+
+    scenarioButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const scenario = SCENARIOS.find((item) => item.id === btn.dataset.scenario);
+        if (!scenario) return;
+        appState.regionMode = scenario.regionMode;
+        appState.regionCount = scenario.regionCount;
+        appState.layout = scenario.layout || 'data';
+        generateNodes(scenario.totalNodes);
+      });
     });
 
     regionToggleBtns.forEach(btn => {
@@ -996,12 +1392,19 @@
 
     replicationFlowToggle.addEventListener('change', toggleReplicationFlows);
 
+    corruptBtn.addEventListener('click', toggleCorruption);
+    upgradePlayBtn.addEventListener('click', toggleUpgradePlayback);
+    upgradeNextBtn.addEventListener('click', () => {
+      stopUpgradePlayback();
+      advanceUpgrade();
+    });
+
     regionCountBtns.forEach(btn => {
       btn.addEventListener('click', () => {
         const count = parseInt(btn.id.replace('region-count-', ''), 10);
         if (appState.regionCount !== count) {
           appState.regionCount = count;
-          generateNodes(appState.totalNodes);
+          switchToManual();
         }
       });
     });
@@ -1031,21 +1434,6 @@
     // Initial load with 3 nodes
     initTheme();
     window.addEventListener('load', () => generateNodes(3));
-
-    // --- Add region count button logic ---
-    regionCountBtns.forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const count = parseInt(btn.id.replace('region-count-', ''), 10);
-        if (appState.regionCount !== count) {
-          appState.regionCount = count;
-          // Update button styles
-          regionCountBtns.forEach(b => b.classList.remove('active'));
-          btn.classList.add('active');
-          // Regenerate nodes to update region assignment and UI
-          generateNodes(appState.totalNodes);
-        }
-      });
-    });
 
   </script>
 </body>
