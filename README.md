@@ -1,10 +1,30 @@
-# MongoDB High Availability Visualizer
+# MongoDB Resilience Lab
 
-A clickable replica-set demo for infrastructure teams and enterprise architects. Pick a story, fail a node or a region, and read whether writes still have a majority, what the RPO and RTO are, and who has to act.
+A browser-only high availability simulator. Compare two replica sets under the same outage, follow application requests through failover and estimate business impact. All activity is synthetic. No Atlas account, build step or database connection is required.
 
-https://davidhiltenbrand.github.io/MongoDBHighAvailabilityVisualizer/
+Open **index.html** directly or run `python3 -m http.server 8080` from this directory and visit [localhost:8080](http://localhost:8080). Choose **Advanced** for the eight original scenarios.
 
-## What the room should do
+## Two-minute customer walkthrough
+
+1. Set the workload, request rate, average value and currency with the top-right button. Use the default 1,000 transfers per second for a quick demo.
+2. Leave **Region · Singapore** selected and click **Run outage**. Both deployments have five voting members. A loses three and cannot elect a primary. B loses two and has the three votes it needs.
+3. At 12 simulated seconds B has a primary. At 13 seconds the driver reconnects. By 26 seconds the queue has drained. Click a request ID to inspect samples, including the first affected request.
+4. Pause at 30 seconds. With the default 20-second deadline, A has 20,000 queued and 10,000 timed out. B has retried all 13,000 delayed requests. Compare the value exposed and the annual downtime budget left.
+5. Select **Restore sites** and play to recover A. **Reset** clears the run and keeps your inputs. Try **Cloud · AWS** next. B now loses both Bangkok members and the Tokyo member.
+6. Use **Edit** to move individual voters between clouds, regions and zones. Match region names across providers for shared geographic failures. A cloud region is provider-specific and an AZ belongs to one cloud region. Primary and secondary tests target the initial primary and one secondary in each deployment.
+
+## How to interpret the numbers
+
+- The simulator uses the majority function from `ha-model.js`. All V2 members are assumed current, data-bearing, voting and eligible for election. Node 1 starts as primary. The first surviving candidate wins after the configured interval. The model assumes application connectivity to survivors and immediate member rejoin on restore.
+- Playback is in one-second batches. The clock restarts at injection. Completed requests include pre-outage traffic. App downtime runs until writes resume, including driver discovery. The throughput line shows the current service rate over a 40-second window with a steady baseline.
+- The simulated application buffers one batch per second up to its deadline and retries with 100% spare capacity after reconnecting. This is an illustrative application policy, not a driver guarantee. A timed-out operation requires reconciliation.
+- Exposure is affected requests multiplied by average value. Estimated unrecovered value is timed-out requests multiplied by average value and the assumed unrecovered share. Neither is evidence of lost data or actual lost revenue. The downtime budget is 365 days multiplied by the allowed unavailable fraction, less this run's interruption.
+- Provider and location labels describe failure domains. The simulator does not validate Atlas availability, network topology, latency or service guarantees. Settings last until the page reloads.
+
+Run both test suites with `node --test *.test.cjs`.
+
+## Advanced mode
+
 
 1. **Survive an AZ.** 3 voting members, one per availability zone, in one region. Fail one node. Writes continue. A regional outage still stops writes.
 2. **Two-region design.** 5 voting members, 3 in Region 1 and 2 in Region 2. Fail Region 1 and writes stop. Fail Region 2 and writes continue. The smaller region cannot take over.
@@ -39,15 +59,15 @@ Losing majority is **no primary, writes rejected**. It is not a read-only cluste
 
 Manual controls are still there: 3, 5, or 7 nodes, single region or 2 or 3 regions, and replication arrows from the primary. An arrow that would run through another member hops over it or curves around it, so the picture never suggests chained replication. Manual layouts split members evenly across regions, and any remainder goes to the lowest-numbered regions. Leaving a story with **Deployment** or **# of Regions** keeps the story's voting member count and drops its extras (read node, delayed member, arbiter). So Remote read node becomes 3 data members, and Bad write becomes 5.
 
-## Run locally
+### Run locally
 
 ```bash
 python3 -m http.server 8080
 ```
 
-Open `http://localhost:8080`. The page loads `ha-model.js` with a normal script tag, so a static server or GitHub Pages both work.
+Open `http://localhost:8080/advanced.html`. The page loads `ha-model.js` with a normal script tag, so a static server or GitHub Pages both work.
 
-## Tests
+### Tests
 
 The golden path is the quorum decision, the comparison lines, the upgrade sequence, and the three replication lag branches (oplog window math, replay versus resync, the stall during a resync, and the resync that only completes after the oplog grows) for the eight stories above, a presenter card with a "why it matters" line for every step, and leaving any story through the manual controls.
 
@@ -55,6 +75,6 @@ The golden path is the quorum decision, the comparison lines, the upgrade sequen
 node --test ha-model.test.cjs
 ```
 
-## Out of scope
+### Out of scope
 
-This app does not visualize sharded clusters, dedicated search nodes, or analytics nodes. Region labels are generic. It does not estimate cross-region latency or cost, and it does not animate a restore. The replication lag story uses preset numbers, not a calculator, and does not cover flow control or `maxStalenessSeconds`.
+Advanced mode does not visualize sharded clusters, dedicated search nodes, or analytics nodes. Region labels are generic. It does not estimate cross-region latency or cost, and it does not animate a restore. The replication lag story uses preset numbers, not a calculator, and does not cover flow control or `maxStalenessSeconds`.
