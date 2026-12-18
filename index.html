@@ -33,6 +33,7 @@
         <button type="button" data-scenario="region" title="5 nodes across 3 regions: 2, 2, and 1">Survive a region</button>
         <button type="button" data-scenario="bad-write" title="Survive a region, plus a delayed member and a backup. Then corrupt the data.">Bad write</button>
         <button type="button" data-scenario="upgrade" title="3 nodes, one zone each. Roll binaries, then flip FCV.">Rolling upgrade</button>
+        <button type="button" data-scenario="lag" title="3 nodes, one zone each. Lose a secondary inside, then past, the oplog window.">Replication lag</button>
       </div>
     </div>
     <div class="control-group" aria-label="Configure cluster">
@@ -80,13 +81,18 @@
       </div>
     </div>
 
-    <div id="upgrade-group" class="control-group hidden" aria-label="Rolling upgrade">
-      <div class="control-subgroup">
-        <span>Rolling Upgrade:</span>
-        <button type="button" id="upgrade-play-btn">Play</button>
-        <button type="button" id="upgrade-next-btn">Next step</button>
-        <span id="upgrade-step" class="upgrade-step"></span>
+    <div id="player-group" class="control-group hidden" aria-label="Story steps">
+      <div id="lag-branches" class="control-subgroup story-controls hidden">
+        <span>Replication Lag:</span>
       </div>
+      <div class="control-subgroup">
+        <span id="player-title">Rolling Upgrade:</span>
+        <button type="button" id="back-btn" title="Previous step (Left arrow or Page Up)">Back</button>
+        <button type="button" id="play-btn">Play</button>
+        <button type="button" id="next-btn" title="Next step (Right arrow or Page Down)">Next step</button>
+        <span id="player-step" class="player-step"></span>
+      </div>
+      <div id="step-pills" class="control-subgroup step-pills" role="group" aria-label="Jump to step"></div>
     </div>
 
     <div class="control-group" aria-label="Reset and display options">
@@ -112,7 +118,23 @@
     <div id="visualization-container"></div>
   </div>
 
+  <figure id="oplog-gauge" class="oplog-gauge hidden" aria-label="Oplog window">
+    <div class="oplog-gauge-track" aria-hidden="true">
+      <div class="oplog-gauge-window"></div>
+      <div class="oplog-gauge-used"></div>
+      <div class="oplog-gauge-need"></div>
+    </div>
+    <figcaption class="oplog-gauge-caption"></figcaption>
+  </figure>
+
   <p id="status-text" data-phase="writable">Status: Primary accepting writes</p>
+
+  <section id="step-card" class="step-card hidden" aria-live="polite" aria-label="Current step">
+    <p class="step-card-count"></p>
+    <h2 class="step-card-title"></h2>
+    <p class="step-card-detail"></p>
+    <p class="step-card-why"><strong>Why it matters:</strong> <span></span></p>
+  </section>
 
   <section id="insight" class="insight" aria-live="polite" aria-label="Availability decision">
     <dl class="insight-grid">
@@ -128,7 +150,7 @@
         <dt>Reads</dt>
         <dd id="insight-reads"></dd>
       </div>
-      <div>
+      <div id="insight-infra-row">
         <dt>Infra</dt>
         <dd id="insight-infra"></dd>
       </div>
@@ -217,10 +239,25 @@
     const insightActor = document.getElementById('insight-actor');
     const corruptControls = document.getElementById('corrupt-controls');
     const corruptBtn = document.getElementById('corrupt-btn');
-    const upgradeGroup = document.getElementById('upgrade-group');
-    const upgradePlayBtn = document.getElementById('upgrade-play-btn');
-    const upgradeNextBtn = document.getElementById('upgrade-next-btn');
-    const upgradeStepText = document.getElementById('upgrade-step');
+    const playerGroup = document.getElementById('player-group');
+    const playerTitle = document.getElementById('player-title');
+    const backBtn = document.getElementById('back-btn');
+    const playBtn = document.getElementById('play-btn');
+    const nextBtn = document.getElementById('next-btn');
+    const playerStepText = document.getElementById('player-step');
+    const stepPills = document.getElementById('step-pills');
+    const stepCard = document.getElementById('step-card');
+    const stepCardCount = stepCard.querySelector('.step-card-count');
+    const stepCardTitle = stepCard.querySelector('.step-card-title');
+    const stepCardDetail = stepCard.querySelector('.step-card-detail');
+    const stepCardWhy = stepCard.querySelector('.step-card-why span');
+    const insightInfraRow = document.getElementById('insight-infra-row');
+    const lagBranches = document.getElementById('lag-branches');
+    const oplogGauge = document.getElementById('oplog-gauge');
+    const gaugeWindow = oplogGauge.querySelector('.oplog-gauge-window');
+    const gaugeUsed = oplogGauge.querySelector('.oplog-gauge-used');
+    const gaugeNeed = oplogGauge.querySelector('.oplog-gauge-need');
+    const gaugeCaption = oplogGauge.querySelector('.oplog-gauge-caption');
     const {
       assignMembers,
       assignZones,
@@ -232,11 +269,17 @@
       majority,
       manualNodeCount,
       matchingScenario,
-      upgradeSteps,
+      memberBadge,
+      oplogSummary,
+      stepCaption,
+      storyPlayback,
       SCENARIOS,
+      LAG_BRANCHES,
       DELAY_LABEL,
     } = HaModel;
-    const UPGRADE_STEP_MS = 1600;
+    const STEP_MS = 1600;
+    const STEP_KEYS = { ArrowRight: 1, PageDown: 1, ArrowLeft: -1, PageUp: -1 };
+    const PLAYER_TITLES = { upgrade: 'Rolling Upgrade:', lag: 'Steps:' };
     const THEME_STORAGE_KEY = 'theme-preference';
 
     const COLORS = {
@@ -261,16 +304,17 @@
       failedIndices: new Set(),
       regionMode: 'single', // 'single' or 'multi'
       regionCount: 2, // 2 or 3
-      layout: 'data', // 'data' | 'psa' | 'read-node' | 'bad-write' | 'upgrade'
+      layout: 'data', // 'data' | 'psa' | 'read-node' | 'bad-write' | 'upgrade' | 'lag'
       members: [], // { region, kind: 'data' | 'arbiter' | 'readonly' | 'delayed' }
       corrupted: false,
-      upgrade: null, // { steps, index } while the rolling upgrade story is active
+      playback: null, // { label, steps, index } while a stepped story (upgrade, lag) owns the state
+      lagBranch: LAG_BRANCHES[0].id,
       nodeRegions: [], // Array of region numbers for each node
       regionStatus: {1: true, 2: true, 3: true}, // true = available, false = outage
       showReplicationFlows: false,
     };
 
-    let upgradeTimer = null;
+    let playbackTimer = null;
     let resizeRaf = null;
     let lastObservedSize = { width: 0, height: 0 };
     let flowAnimationId = null;
@@ -585,6 +629,7 @@
 
       for (let i = 0; i < appState.totalNodes; i++) {
         if (i === primaryIndex || appState.failedIndices.has(i) || !memberHoldsData(i)) continue;
+        if (replStateOf(i) === 'RECOVERING') continue;
 
         const secondaryNode = vizContainer.querySelector(`.node[data-id='${i}']`);
         if (!secondaryNode) continue;
@@ -683,8 +728,22 @@
       return `Region ${region}`;
     }
 
-    function currentUpgradeStep() {
-      return appState.upgrade ? appState.upgrade.steps[appState.upgrade.index] : null;
+    function currentStep() {
+      return appState.playback ? appState.playback.steps[appState.playback.index] : null;
+    }
+
+    function replStateOf(index) {
+      const step = currentStep();
+      return step && step.states ? step.states[index] : null;
+    }
+
+    function storyRole(step, index) {
+      const state = step.states ? step.states[index] : null;
+      if (state === 'RECOVERING') return { text: 'Recovering', className: 'stale' };
+      if (state === 'STARTUP2') return { text: 'Initial sync', className: 'stale' };
+      return index === step.primaryIndex
+        ? { text: 'Primary', className: 'primary' }
+        : { text: 'Secondary', className: 'secondary' };
     }
 
     function roleLabel(index, isPrimary) {
@@ -699,8 +758,9 @@
 
     function memberMarkup(index, isPrimary) {
       const role = roleLabel(index, isPrimary);
-      const step = currentUpgradeStep();
-      const versionBadge = step ? `<span class="version-badge">${step.versions[index]}</span>` : '';
+      const step = currentStep();
+      const versionBadge = step && step.versions ? `<span class="version-badge">${step.versions[index]}</span>` : '';
+      const replState = step && step.states ? '<span class="repl-state"></span>' : '';
       const note = role.note ? `<span class="sublabel">${role.note}</span>` : '';
       const zone = appState.regionMode === 'single'
         ? `<span class="region-label">Zone ${assignZones(appState.totalNodes)[index]}</span>`
@@ -726,6 +786,7 @@
         </div>
         <p class="label ${role.className}">${role.text}</p>
         ${note}
+        ${replState}
         ${zone}
       `;
     }
@@ -759,23 +820,25 @@
       // 1. Reset state and UI
       lastObservedSize = { width: 0, height: 0 };
       vizContainer.innerHTML = '';
-      stopUpgradePlayback();
+      stopPlayback();
       appState.members = assignMembers(numNodes, appState.regionMode, appState.regionCount, appState.layout);
       appState.totalNodes = appState.members.length;
       appState.primaryIndex = 0;
       appState.failedIndices = new Set();
       appState.corrupted = false;
-      appState.upgrade = appState.layout === 'upgrade'
-        ? { steps: upgradeSteps(appState.members, 0), index: 0 }
-        : null;
+      appState.playback = storyPlayback(appState.layout, appState.members, appState.lagBranch);
       appState.nodeRegions = appState.members.map((member) => member.region);
       numNodes = appState.totalNodes;
       corruptControls.classList.toggle('hidden', appState.layout !== 'bad-write');
       corruptBtn.textContent = 'Corrupt data';
       corruptBtn.setAttribute('aria-pressed', 'false');
       corruptBtn.classList.remove('outage');
-      upgradeGroup.classList.toggle('hidden', !appState.upgrade);
-      vizContainer.classList.toggle('locked', Boolean(appState.upgrade));
+      playerGroup.classList.toggle('hidden', !appState.playback);
+      playerTitle.textContent = PLAYER_TITLES[appState.layout] || '';
+      lagBranches.classList.toggle('hidden', appState.layout !== 'lag');
+      updateLagBranchStyles();
+      renderStepPills();
+      vizContainer.classList.toggle('locked', Boolean(appState.playback));
 
       // Reset region status if switching to single region
       if (appState.regionMode === 'single') {
@@ -931,9 +994,10 @@
       updateRegionModeStyles();
       updateScenarioStyles();
       updateReplicationFlowToggle();
-      if (appState.upgrade) {
-        applyUpgradeStep(0);
+      if (appState.playback) {
+        applyStoryStep(0);
       } else {
+        renderGauge(null);
         updateStatus();
       }
       requestAnimationFrame(() => updateReplicationFlows());
@@ -944,7 +1008,7 @@
      * @param {MouseEvent} event The click event.
      */
     function handleNodeClick(event) {
-      if (appState.upgrade) return;
+      if (appState.playback) return;
       const nodeEl = event.currentTarget;
       const nodeId = parseInt(nodeEl.dataset.id, 10);
 
@@ -1096,7 +1160,7 @@
      * then Region 2, then Region 3.
      */
     function electNewPrimary() {
-      if (appState.upgrade) return;
+      if (appState.playback) return;
 
       // If not enough voting members for majority, no primary should be assigned
       if (votingUpCount() < majority(votingTotalCount())) {
@@ -1178,14 +1242,14 @@
         members: appState.members,
         layout: appState.layout,
         corrupted: appState.corrupted,
-        upgrade: appState.upgrade,
+        playback: appState.playback,
         failedIndices: appState.failedIndices,
       };
     }
 
     function setLabel(label, text, className) {
       label.textContent = text;
-      label.classList.remove('primary', 'secondary');
+      label.classList.remove('primary', 'secondary', 'stale');
       label.classList.add(className);
     }
 
@@ -1218,6 +1282,19 @@
       insightObjective.textContent = decision.objective;
       insightRpoRto.textContent = decision.rpoRto;
       insightActor.textContent = decision.actor;
+      renderStepCard(decision);
+    }
+
+    function renderStepCard(decision) {
+      const card = decision.step;
+      stepCard.classList.toggle('hidden', !card);
+      insightInfraRow.classList.toggle('hidden', Boolean(card));
+      if (!card) return;
+      stepCard.dataset.phase = decision.phase;
+      stepCardCount.textContent = card.label;
+      stepCardTitle.textContent = card.title;
+      stepCardDetail.textContent = card.detail;
+      stepCardWhy.textContent = card.why;
     }
 
     function toggleCorruption() {
@@ -1228,22 +1305,36 @@
       updateStatus();
     }
 
-    // --- Rolling upgrade playback ---
+    // --- Stepped story playback (rolling upgrade, replication lag) ---
 
-    function stopUpgradePlayback() {
-      if (upgradeTimer !== null) {
-        clearInterval(upgradeTimer);
-        upgradeTimer = null;
+    function stopPlayback() {
+      if (playbackTimer !== null) {
+        clearInterval(playbackTimer);
+        playbackTimer = null;
       }
-      upgradePlayBtn.textContent = 'Play';
-      upgradePlayBtn.setAttribute('aria-pressed', 'false');
+      playBtn.textContent = 'Play';
+      playBtn.setAttribute('aria-pressed', 'false');
     }
 
-    function applyUpgradeStep(index) {
-      if (!appState.upgrade) return;
-      const steps = appState.upgrade.steps;
+    function renderGauge(step) {
+      const gauge = step ? step.gauge : null;
+      oplogGauge.classList.toggle('hidden', !gauge);
+      if (!gauge) return;
+      const scale = Math.max(gauge.windowHours, gauge.usedHours, gauge.needHours ?? 0);
+      const percent = (hours) => `${(hours / scale) * 100}%`;
+      gaugeWindow.style.width = percent(gauge.windowHours);
+      gaugeUsed.style.width = percent(gauge.usedHours);
+      gaugeNeed.classList.toggle('hidden', gauge.needHours === null);
+      if (gauge.needHours !== null) gaugeNeed.style.left = percent(gauge.needHours);
+      oplogGauge.classList.toggle('oplog-gauge--short', !gauge.fits);
+      gaugeCaption.textContent = oplogSummary(step);
+    }
+
+    function applyStoryStep(index) {
+      if (!appState.playback) return;
+      const steps = appState.playback.steps;
       const bounded = Math.max(0, Math.min(index, steps.length - 1));
-      appState.upgrade = { steps, index: bounded };
+      appState.playback = { ...appState.playback, index: bounded };
       const step = steps[bounded];
 
       appState.failedIndices = new Set(step.down);
@@ -1251,49 +1342,135 @@
 
       vizContainer.querySelectorAll('.node[data-id]').forEach((nodeEl) => {
         const i = parseInt(nodeEl.dataset.id, 10);
-        nodeEl.classList.toggle('restarting', appState.failedIndices.has(i));
+        const isDown = appState.failedIndices.has(i);
+        const state = step.states ? step.states[i] : null;
+        nodeEl.classList.toggle('restarting', isDown && !step.states);
+        nodeEl.classList.toggle('failed', isDown && Boolean(step.states));
+        nodeEl.classList.toggle('syncing', state === 'STARTUP2');
+        nodeEl.classList.toggle('stale', state === 'RECOVERING');
         const badge = nodeEl.querySelector('.version-badge');
         if (badge) {
           badge.textContent = step.versions[i];
           badge.classList.toggle('version-badge--new', step.versions[i] === HaModel.UPGRADE.to);
         }
+        const replState = nodeEl.querySelector('.repl-state');
+        if (replState) {
+          replState.textContent = memberBadge(step, i);
+          replState.classList.toggle('repl-state--warn', state === 'RECOVERING' || state === 'STARTUP2' || isDown);
+        }
         const label = nodeEl.querySelector('.label');
         if (label && isElectableMember(i)) {
-          const isPrimary = i === step.primaryIndex;
-          setLabel(label, isPrimary ? 'Primary' : 'Secondary', isPrimary ? 'primary' : 'secondary');
+          const role = storyRole(step, i);
+          setLabel(label, role.text, role.className);
         }
       });
 
-      upgradeStepText.textContent = `Step ${bounded + 1} of ${steps.length}. FCV ${step.fcv}`;
-      upgradeNextBtn.disabled = bounded === steps.length - 1;
+      playerStepText.textContent = stepCaption(step);
+      backBtn.disabled = bounded === 0;
+      nextBtn.disabled = bounded === steps.length - 1;
+      stepPills.querySelectorAll('[data-step]').forEach((pill) => {
+        const isCurrent = Number(pill.dataset.step) === bounded;
+        pill.classList.toggle('active', isCurrent);
+        if (isCurrent) pill.setAttribute('aria-current', 'step');
+        else pill.removeAttribute('aria-current');
+      });
+      renderGauge(step.gauge ? step : null);
       updateStatus();
       updateReplicationFlows();
     }
 
-    function advanceUpgrade() {
-      if (!appState.upgrade) return;
-      const last = appState.upgrade.steps.length - 1;
-      if (appState.upgrade.index >= last) {
-        stopUpgradePlayback();
-        return;
-      }
-      applyUpgradeStep(appState.upgrade.index + 1);
-      if (appState.upgrade.index >= last) stopUpgradePlayback();
+    function renderStepPills() {
+      stepPills.innerHTML = '';
+      if (!appState.playback) return;
+      appState.playback.steps.forEach((step, index) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'step-pill';
+        pill.dataset.step = String(index);
+        pill.textContent = String(index + 1);
+        pill.title = step.title;
+        pill.setAttribute('aria-label', `Step ${index + 1}: ${step.title}`);
+        pill.addEventListener('click', () => goToStep(index));
+        stepPills.appendChild(pill);
+      });
     }
 
-    function toggleUpgradePlayback() {
-      if (!appState.upgrade) return;
-      if (upgradeTimer !== null) {
-        stopUpgradePlayback();
+    /**
+     * Manual navigation: any presenter action takes over from auto play.
+     */
+    function goToStep(index) {
+      if (!appState.playback) return;
+      stopPlayback();
+      applyStoryStep(index);
+    }
+
+    function advanceStory() {
+      if (!appState.playback) return;
+      const last = appState.playback.steps.length - 1;
+      if (appState.playback.index >= last) {
+        stopPlayback();
         return;
       }
-      if (appState.upgrade.index >= appState.upgrade.steps.length - 1) {
-        applyUpgradeStep(0);
+      applyStoryStep(appState.playback.index + 1);
+      if (appState.playback.index >= last) stopPlayback();
+    }
+
+    function handleStepKey(event) {
+      if (!appState.playback || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.target.closest && event.target.closest('input, textarea, select')) return;
+      const last = appState.playback.steps.length - 1;
+      const target = event.key === 'Home' ? 0
+        : event.key === 'End' ? last
+        : STEP_KEYS[event.key] ? appState.playback.index + STEP_KEYS[event.key]
+        : null;
+      if (target === null) return;
+      event.preventDefault();
+      goToStep(target);
+    }
+
+    function togglePlayback() {
+      if (!appState.playback) return;
+      if (playbackTimer !== null) {
+        stopPlayback();
+        return;
       }
-      upgradePlayBtn.textContent = 'Pause';
-      upgradePlayBtn.setAttribute('aria-pressed', 'true');
+      if (appState.playback.index >= appState.playback.steps.length - 1) {
+        applyStoryStep(0);
+      }
+      playBtn.textContent = 'Pause';
+      playBtn.setAttribute('aria-pressed', 'true');
       const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      upgradeTimer = setInterval(advanceUpgrade, reduceMotion ? UPGRADE_STEP_MS * 2 : UPGRADE_STEP_MS);
+      playbackTimer = setInterval(advanceStory, reduceMotion ? STEP_MS * 2 : STEP_MS);
+    }
+
+    // --- Replication lag branches ---
+
+    function createLagBranchButtons() {
+      LAG_BRANCHES.forEach((branch) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.lagBranch = branch.id;
+        btn.textContent = branch.label;
+        btn.addEventListener('click', () => selectLagBranch(branch.id));
+        lagBranches.appendChild(btn);
+      });
+    }
+
+    function updateLagBranchStyles() {
+      lagBranches.querySelectorAll('[data-lag-branch]').forEach((btn) => {
+        const isActive = btn.dataset.lagBranch === appState.lagBranch;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      });
+    }
+
+    function selectLagBranch(branchId) {
+      stopPlayback();
+      appState.lagBranch = branchId;
+      appState.playback = storyPlayback(appState.layout, appState.members, branchId);
+      updateLagBranchStyles();
+      renderStepPills();
+      applyStoryStep(0);
     }
     
     /**
@@ -1393,11 +1570,11 @@
     replicationFlowToggle.addEventListener('change', toggleReplicationFlows);
 
     corruptBtn.addEventListener('click', toggleCorruption);
-    upgradePlayBtn.addEventListener('click', toggleUpgradePlayback);
-    upgradeNextBtn.addEventListener('click', () => {
-      stopUpgradePlayback();
-      advanceUpgrade();
-    });
+    playBtn.addEventListener('click', togglePlayback);
+    backBtn.addEventListener('click', () => goToStep(appState.playback.index - 1));
+    nextBtn.addEventListener('click', () => goToStep(appState.playback.index + 1));
+    document.addEventListener('keydown', handleStepKey);
+    createLagBranchButtons();
 
     regionCountBtns.forEach(btn => {
       btn.addEventListener('click', () => {

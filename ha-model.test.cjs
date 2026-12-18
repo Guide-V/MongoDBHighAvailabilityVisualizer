@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const {
   SCENARIOS,
   UPGRADE,
+  OPLOG,
+  LAG_BRANCHES,
   majority,
   assignZones,
   assignRegions,
@@ -12,6 +14,13 @@ const {
   matchingScenario,
   damagedIndices,
   upgradeSteps,
+  oplogWindowHours,
+  headroomHours,
+  canCatchUp,
+  initialSyncFits,
+  lagSteps,
+  storyPlayback,
+  memberBadge,
   brief,
 } = require("./ha-model.js");
 
@@ -78,7 +87,7 @@ test("manual layouts split nodes evenly and give the remainder to the lowest reg
 });
 
 test("leaving any story through the deployment controls keeps its voting count and fills every region", () => {
-  const expected = { az: 3, "two-region": 5, "read-node": 3, psa: 3, region: 5, "bad-write": 5, upgrade: 3 };
+  const expected = { az: 3, "two-region": 5, "read-node": 3, psa: 3, region: 5, "bad-write": 5, upgrade: 3, lag: 3 };
 
   SCENARIOS.forEach((scenario) => {
     const { members } = stateFor(scenario.id);
@@ -108,9 +117,7 @@ test("leaving any story through the deployment controls keeps its voting count a
 test("every story carries the comparison lines", () => {
   SCENARIOS.forEach((scenario) => {
     const state = stateFor(scenario.id);
-    if (scenario.layout === "upgrade") {
-      state.upgrade = { steps: upgradeSteps(state.members, 0), index: 0 };
-    }
+    state.playback = storyPlayback(scenario.layout, state.members);
     const decision = brief(state);
     assert.ok(decision.objective.length > 0, `${scenario.id} objective`);
     assert.match(decision.rpoRto, /RPO/, `${scenario.id} rpo`);
@@ -296,12 +303,13 @@ test("a rolling upgrade never loses quorum, elects once, and flips FCV last", ()
     const decision = brief({
       ...state,
       failedIndices: step.down,
-      upgrade: { steps, index },
+      playback: { label: "Upgrade", steps, index },
     });
     assert.equal(decision.phase, "writable", `step ${index} keeps writes`);
     assert.equal(decision.infra, step.detail);
     assert.match(decision.quorum, new RegExp(`FCV ${step.fcv.replace(".", "\\.")}`));
-    assert.match(decision.statusLabel, new RegExp(`Upgrade step ${index + 1} of 9`));
+    assert.equal(decision.step.label, `Upgrade step ${index + 1} of 9`);
+    assert.equal(decision.step.title, step.title);
     if (step.down.length === 1) {
       assert.notEqual(step.down[0], step.primaryIndex, `step ${index} never restarts the primary`);
     }
@@ -321,6 +329,161 @@ test("a rolling upgrade never loses quorum, elects once, and flips FCV last", ()
   assert.match(steps[steps.length - 2].detail, /rolls binaries back to 8\.0 with no restore/);
   assert.match(steps[steps.length - 1].detail, /confirm: true/);
   assert.match(steps[steps.length - 1].detail, /removing every persisted 9\.0-only feature/);
+});
+
+function playLag(branchId) {
+  const state = stateFor("lag");
+  const playback = storyPlayback("lag", state.members, branchId);
+  return playback.steps.map((step, index) => ({
+    step,
+    decision: brief({ ...state, failedIndices: step.down, playback: { ...playback, index } }),
+  }));
+}
+
+const LAGGING = 2;
+const lastOf = (items) => items[items.length - 1];
+
+test("the oplog window is size over churn, and it decides between replay and resync", () => {
+  assert.equal(oplogWindowHours(OPLOG), 25);
+  assert.equal(oplogWindowHours({ sizeGB: 50, churnGBPerHour: 10 }), 5);
+  assert.equal(headroomHours(25, 6), 19);
+  assert.equal(headroomHours(25, 30), 0);
+
+  const byId = Object.fromEntries(LAG_BRANCHES.map((branch) => [branch.id, branch]));
+  assert.ok(canCatchUp(oplogWindowHours(OPLOG), byId.short.outageHours), "short outage fits the window");
+  assert.ok(!canCatchUp(oplogWindowHours(OPLOG), byId.long.outageHours), "long outage falls off the oplog");
+  assert.ok(initialSyncFits(oplogWindowHours(OPLOG), OPLOG.initialSyncHours));
+  assert.ok(
+    !initialSyncFits(oplogWindowHours({ sizeGB: OPLOG.sizeGB, churnGBPerHour: byId.bulk.bulkChurnGBPerHour }), OPLOG.initialSyncHours),
+    "bulk churn shrinks the window below the initial sync"
+  );
+});
+
+test("a secondary away inside the oplog window catches up by replay with no resync", () => {
+  const played = playLag("short");
+
+  played.forEach(({ step, decision }, index) => {
+    assert.equal(decision.phase, "writable", `step ${index} keeps writes`);
+    assert.equal(step.primaryIndex, 0, `step ${index} needs no election`);
+    assert.ok(step.gauge.fits, `step ${index} stays inside the window`);
+    assert.ok(!step.states.some((state) => state === "RECOVERING" || state === "STARTUP2"), `step ${index} needs no resync`);
+    assert.equal(decision.infra, step.detail);
+    assert.equal(decision.step.label, `Short outage step ${index + 1} of ${played.length}`);
+  });
+
+  const away = played.find(({ step }) => step.lagHours[LAGGING] > 0 && step.states[LAGGING] === "DOWN");
+  assert.equal(away.step.gauge.headroomHours, 19);
+  assert.match(away.decision.quorum, /window 25 h\. Zone C lag 6 h, headroom 19 h/);
+
+  const replaying = played.find(({ step }) => step.states[LAGGING] === "SECONDARY" && step.lagHours[LAGGING] > 0);
+  assert.match(replaying.decision.reads, /Zone C returns data 6 h old/);
+  assert.equal(memberBadge(replaying.step, LAGGING), "6 h behind");
+
+  const { step: last } = lastOf(played);
+  assert.deepEqual([...last.states], ["PRIMARY", "SECONDARY", "SECONDARY"]);
+  assert.deepEqual([...last.lagHours], [0, 0, 0]);
+  assert.match(last.detail, /no human action/);
+});
+
+test("a secondary away past the window goes stale, resyncs, and stalls majority writes if a second member fails", () => {
+  const played = playLag("long");
+  const window = oplogWindowHours(OPLOG);
+
+  played.forEach(({ step, decision }, index) => {
+    assert.notEqual(decision.phase, "no-primary", `step ${index} keeps a primary`);
+    assert.equal(step.primaryIndex, 0, `step ${index} needs no election`);
+    assert.ok(step.down.length <= 1, `step ${index} loses at most one member`);
+    if (step.states[LAGGING] === "RECOVERING") {
+      assert.ok(step.lagHours[LAGGING] > window, `step ${index} is stale only past the window`);
+    }
+  });
+
+  const stale = played.find(({ step }) => step.states[LAGGING] === "RECOVERING");
+  assert.equal(stale.decision.phase, "writable");
+  assert.match(stale.decision.quorum, /3 of 3 voting members up/);
+  assert.match(stale.decision.quorum, /Can acknowledge w:majority: 2\. A member in RECOVERING votes/);
+  assert.match(stale.decision.reads, /serves no reads while it is RECOVERING/);
+  assert.match(stale.step.detail, /manual intervention/);
+  assert.equal(memberBadge(stale.step, LAGGING), "too stale to catch up");
+  assert.ok(!stale.step.gauge.fits);
+
+  const resync = played.find(({ step }) => step.states[LAGGING] === "STARTUP2");
+  assert.match(resync.step.detail, /empties its dbPath/);
+  assert.match(resync.step.detail, /File copy based initial sync \(Enterprise\)/);
+  assert.match(resync.step.detail, /On Atlas/);
+  assert.equal(resync.step.gauge.needHours, OPLOG.initialSyncHours);
+  assert.ok(resync.step.gauge.fits);
+
+  const stalled = played.filter(({ decision }) => decision.phase === "majority-stalled");
+  assert.equal(stalled.length, 1, "only the second failure stalls majority writes");
+  assert.equal(stalled[0].step.states[1], "DOWN");
+  assert.equal(stalled[0].step.states[LAGGING], "STARTUP2");
+  assert.equal(stalled[0].decision.statusLabel, "Primary elected. Majority writes stalled.");
+  assert.match(stalled[0].decision.step.label, /^Long outage step \d of 9$/);
+  assert.match(stalled[0].decision.quorum, /2 of 3 voting members up/);
+  assert.match(stalled[0].decision.writes, /fewer members than a majority can acknowledge/);
+
+  const { step: last } = lastOf(played);
+  assert.deepEqual([...last.states], ["PRIMARY", "SECONDARY", "SECONDARY"]);
+  assert.match(last.detail, /oplog over 60 GB/);
+});
+
+test("an initial sync longer than the oplog window restarts until the source oplog grows", () => {
+  const played = playLag("bulk");
+
+  played.forEach(({ step, decision }, index) => {
+    assert.equal(decision.phase, "writable", `step ${index} keeps writes`);
+    if (step.states[LAGGING] === "SECONDARY") {
+      assert.ok(step.oplog.windowHours > OPLOG.initialSyncHours, `step ${index} completes only with a wide enough window`);
+    }
+  });
+
+  const tooShort = played.filter(({ step }) => step.states[LAGGING] === "STARTUP2" && !step.gauge.fits);
+  assert.ok(tooShort.length > 0, "the bulk load makes the window shorter than the sync");
+  assert.match(tooShort[0].decision.quorum, /longer than the window/);
+
+  const restart = played.find(({ step }) => /finds a gap and restarts/.test(step.title));
+  assert.equal(restart.step.attempt, 2);
+  assert.equal(memberBadge(restart.step, LAGGING), "cloningData, attempt 2");
+  assert.match(restart.step.detail, /after 10 restarts/);
+
+  const resize = played.find(({ step }) => /replSetResizeOplog/.test(step.detail));
+  assert.ok(resize.step.gauge.fits);
+  assert.equal(resize.step.oplog.sizeGB, 100);
+  assert.match(resize.step.detail, /minRetentionHours/);
+  assert.ok(played.indexOf(resize) > played.indexOf(restart), "the fix comes after the failed attempt");
+
+  assert.equal(lastOf(played).step.states[LAGGING], "SECONDARY");
+});
+
+test("every presenter step explains itself to the room in one short line", () => {
+  const steppedStories = [
+    ["upgrade", undefined],
+    ...LAG_BRANCHES.map((branch) => ["lag", branch.id]),
+  ];
+
+  steppedStories.forEach(([layout, branchId]) => {
+    const state = stateFor(layout);
+    const playback = storyPlayback(layout, state.members, branchId);
+    playback.steps.forEach((step, index) => {
+      const where = `${layout}/${branchId ?? "-"} step ${index + 1}`;
+      const card = brief({ ...state, failedIndices: step.down, playback: { ...playback, index } }).step;
+      assert.equal(card.label, `${playback.label} step ${index + 1} of ${playback.steps.length}`, where);
+      assert.ok(card.title.length > 0, `${where} title`);
+      assert.ok(card.detail.length > 0, `${where} detail`);
+      assert.ok(card.why.length > 0 && card.why.length <= 120, `${where} why is one short line`);
+      assert.notEqual(card.why, card.detail, `${where} why adds something`);
+    });
+  });
+
+  assert.equal(brief(stateFor("az")).step, null, "failover stories have no step card");
+});
+
+test("majority-stalled follows who can acknowledge, so the arbiter story is unchanged", () => {
+  const members = assignMembers(3, "single", 2, "lag");
+  assert.deepEqual(lagSteps(members, "unknown"), lagSteps(members, "short"));
+  assert.equal(brief(stateFor("psa", { failedIndices: [0] })).phase, "majority-stalled");
+  assert.equal(brief(stateFor("az", { failedIndices: [1] })).phase, "writable");
 });
 
 test("scenario highlight follows the visible topology", () => {
@@ -351,5 +514,9 @@ test("scenario highlight follows the visible topology", () => {
   assert.equal(
     matchingScenario({ totalNodes: 6, regionMode: "multi", regionCount: 3, layout: "bad-write" })?.id,
     "bad-write"
+  );
+  assert.equal(
+    matchingScenario({ totalNodes: 3, regionMode: "single", regionCount: 2, layout: "lag" })?.id,
+    "lag"
   );
 });

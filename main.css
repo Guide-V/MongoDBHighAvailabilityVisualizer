@@ -417,10 +417,158 @@ h1 {
     color: var(--warning-color);
 }
 
-.upgrade-step {
+.player-step {
     font-size: var(--control-font-size);
     color: var(--tagline-color);
     white-space: nowrap;
+}
+
+.controls button:disabled,
+.controls button:disabled:hover {
+    opacity: 0.4;
+    cursor: default;
+    background-color: var(--page-background);
+    color: var(--control-accent);
+}
+
+.control-subgroup.step-pills {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+}
+
+.controls .step-pill {
+    min-width: 2.4em;
+    padding: 4px 8px;
+    font-size: calc(var(--control-font-size) * 0.9);
+}
+
+/* Presenter step card */
+.step-card {
+    width: min(95vw, 720px);
+    margin: clamp(10px, 2vw, 14px) auto 0;
+    padding: 14px 18px;
+    border: 1px solid var(--divider-color);
+    border-left: 4px solid var(--control-accent);
+    border-radius: 8px;
+}
+
+.step-card.hidden,
+.insight-grid > div.hidden {
+    display: none;
+}
+
+.step-card[data-phase="majority-stalled"],
+.step-card[data-phase="corrupted"] {
+    border-left-color: var(--warning-color);
+}
+
+.step-card[data-phase="no-primary"],
+.step-card[data-phase="offline"] {
+    border-left-color: var(--failure-red);
+}
+
+.step-card-count {
+    margin: 0;
+    color: var(--tagline-color);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.step-card-title {
+    margin: 4px 0 8px;
+    font-size: clamp(1.05rem, 3vw, 1.3rem);
+    line-height: 1.3;
+}
+
+.step-card-detail {
+    margin: 0;
+    font-size: clamp(0.9rem, 2.4vw, 1rem);
+    line-height: 1.5;
+}
+
+.step-card-why {
+    margin: 10px 0 0;
+    padding-top: 10px;
+    border-top: 1px dotted var(--divider-color);
+    font-size: clamp(0.95rem, 2.6vw, 1.08rem);
+    line-height: 1.5;
+}
+
+.step-card-why strong {
+    color: var(--control-accent);
+}
+
+/* Oplog window gauge */
+.oplog-gauge {
+    width: min(95vw, 480px);
+    margin: clamp(4px, 1vw, 8px) auto 0;
+}
+
+.oplog-gauge.hidden,
+.oplog-gauge-need.hidden {
+    display: none;
+}
+
+.oplog-gauge-track {
+    position: relative;
+    height: 14px;
+    border-radius: 999px;
+    background-color: var(--toggle-track-bg);
+    overflow: visible;
+}
+
+.oplog-gauge-window {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: 999px;
+    border: 2px solid var(--control-accent);
+    transition: width 0.4s ease;
+}
+
+.oplog-gauge-used {
+    position: absolute;
+    inset: 3px auto 3px 0;
+    border-radius: 999px;
+    background-color: var(--control-accent);
+    transition: width 0.4s ease, background-color 0.3s;
+}
+
+.oplog-gauge-need {
+    position: absolute;
+    top: -4px;
+    bottom: -4px;
+    width: 3px;
+    margin-left: -1.5px;
+    border-radius: 2px;
+    background-color: var(--dark-text);
+    transition: left 0.4s ease;
+}
+
+.oplog-gauge--short .oplog-gauge-window {
+    border-color: var(--failure-red);
+}
+
+.oplog-gauge--short .oplog-gauge-used {
+    background-color: var(--failure-red);
+}
+
+.oplog-gauge-caption {
+    margin-top: 6px;
+    text-align: center;
+    color: var(--tagline-color);
+    font-size: clamp(0.8rem, 2.2vw, 0.9rem);
+    line-height: 1.4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .oplog-gauge-window,
+    .oplog-gauge-used,
+    .oplog-gauge-need {
+        transition: none;
+    }
 }
 
 .insight-grid > .insight-compare {
@@ -637,7 +785,8 @@ footer svg {
     opacity: 0.35;
 }
 
-.node.restarting .icon-container::before {
+.node.restarting .icon-container::before,
+.node.syncing .icon-container::before {
     content: '';
     position: absolute;
     inset: -4px;
@@ -646,14 +795,51 @@ footer svg {
     animation: restart-spin 1.4s linear infinite;
 }
 
+.node.syncing .icon-container::before {
+    border-color: var(--warning-color);
+}
+
 @keyframes restart-spin {
     to { transform: rotate(360deg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .node.restarting .icon-container::before {
+    .node.restarting .icon-container::before,
+    .node.syncing .icon-container::before {
         animation: none;
     }
+}
+
+/* Replication lag */
+.node.syncing .db-icon {
+    opacity: 0.6;
+}
+
+.node.stale .db-icon {
+    opacity: 0.45;
+    filter: saturate(0.2);
+}
+
+.node .label.stale {
+    color: var(--warning-color);
+}
+
+.node .repl-state {
+    display: block;
+    font-size: calc(var(--label-font-size) * 0.85);
+    color: var(--tagline-color);
+    text-align: center;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+
+.node .repl-state:empty {
+    display: none;
+}
+
+.node .repl-state--warn {
+    color: var(--warning-color);
+    font-weight: 600;
 }
 
 #visualization-container.locked .node {

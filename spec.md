@@ -88,6 +88,59 @@ Arrows were straight lines from the primary to every secondary. In a row of four
 
 Icons are tested as ellipses with a 4 px margin. The database icon's corners are transparent, so an arrow that clips a corner does not read as touching the member. The overlay now allows overflow, because a hop over Region 1 rises a few pixels above the wrapper. This is page geometry, not HA logic, so it stays in `index.html`. It was checked in headless Chrome across every story plus the 7-node layouts: no arrow crosses another member's icon.
 
+## Decision: replication lag is a story about the oplog window
+
+The failover stories treat a member as up or down. The question an infrastructure team asks next is what happens when a member comes back: does it catch up on its own, or does someone have to rebuild it? The **Replication lag** story answers that with one number, the oplog window, which is oplog size divided by oplog churn (GB of oplog written per hour). A secondary that returns inside the window replays the oplog. Past it, the member is stale and needs an initial sync.
+
+Choices, and why:
+
+- **3 members, one per zone, the Rolling upgrade layout.** The quorum math stays trivial (majority 2) so the room watches the oplog, not the vote count.
+- **Preset branches, not sliders.** The presenter needs a repeatable story, and the presets show the three outcomes that matter. Defaults: a 50 GB oplog (the default maximum) at 2 GB/h gives a 25 h window, just above the 24 h minimum the docs recommend. An initial sync takes 8 h.
+  - **Short outage, 6 h:** inside the window, so the member replays the oplog. Nobody acts.
+  - **Long outage, 30 h:** past the window. The member goes `RECOVERING` and is resynced with a logical initial sync.
+  - **Bulk load during resync:** churn rises to 10 GB/h, the window falls to 5 h, and the 8 h sync cannot complete until the source's oplog grows to 100 GB (10 h).
+- **The stall during a resync is the main point.** A member in `RECOVERING` or `STARTUP2` still votes, so quorum reads 3 of 3. But it cannot acknowledge writes. When Zone B fails during the resync, the primary keeps 2 of 3 votes and stays primary, and `w:majority` stalls. This is the same shape as the arbiter story, so it reuses the `majority-stalled` phase rather than adding a new one.
+- **The oplog does not save a down member.** The oplog can grow past its configured size only to keep the majority commit point. In a healthy 3-member set the primary and the other secondary keep moving the commit point, so the oplog truncates normally and the down member falls off. The headroom step says so.
+- **Self-managed and Atlas in the same steps.** Each recovery step names the self-managed action:
+  - empty `dbPath` and restart;
+  - `replSetResizeOplog` with `size` in MB, or `minRetentionHours`;
+  - file copy based initial sync for Enterprise.
+
+  Each also gives the Atlas equivalent: the Replication Lag, Replication Oplog Window, and Replication Headroom alerts with their recommended thresholds, and a snapshot-based initial sync. The "Who acts" line says "an operator, or Atlas, runs the resync". The docs checked do not say Atlas detects a stale member and resyncs it automatically, so the story does not claim that.
+- **No arrow to a `RECOVERING` member.** It is not applying the primary's oplog. A member in `STARTUP2` keeps its arrow, because its initial sync reads from the primary, which is the default source (`primaryPreferred`) for a voting member.
+- **Left out on purpose:** flow control and `maxStalenessSeconds`. Both are real lag topics, but they belong to a slow-secondary story, not an outage story. The Reads line still says a lagging secondary returns stale data and a resyncing one serves none.
+
+Sources: [Replica Set Oplog](https://www.mongodb.com/docs/manual/core/replica-set-oplog/), [Replica Set Member States](https://www.mongodb.com/docs/manual/reference/replica-states/), [Replica Set Data Synchronization](https://www.mongodb.com/docs/manual/core/replica-set-sync/), [Resync a Member of a Self-Managed Replica Set](https://www.mongodb.com/docs/manual/tutorial/resync-replica-set-member/), [Troubleshoot Replica Sets](https://www.mongodb.com/docs/manual/tutorial/troubleshoot-replica-sets/), [Atlas Alert Conditions](https://www.mongodb.com/docs/atlas/reference/alert-conditions/), and [Guidance for Atlas Monitoring and Alerts](https://www.mongodb.com/docs/atlas/architecture/current/monitoring-alerts/).
+
+## Decision: majority-stalled follows who can acknowledge a write
+
+Before this story, `brief()` declared `majority-stalled` only when an arbiter was present and too few data-bearing voters were up. The lag story adds a second way to reach the same state: a voting member that cannot acknowledge writes yet. Instead of a second special case, the rule is now one count. Members that can acknowledge are data-bearing, up, and not in `RECOVERING` or `STARTUP2`. Writes stall when that count is below the majority, and there is no primary when it is 0. The arbiter story gives exactly the results it gave before, and the tests check both stories against the same rule. The `w:majority` sentence changed to match: it now says fewer members than a majority can acknowledge, which is true in both stories.
+
+## Decision: one step player for stepped stories
+
+Rolling upgrade had its own player state (`appState.upgrade`) and its own functions. The lag story needs the same Play / Next step behavior, so both now use `storyPlayback(layout, members, branch)` from the model and one page player (`appState.playback`, `applyStoryStep`). The step label ("Upgrade step N of M", "Long outage step N of M") moved to the presenter card in the next decision. Story members also moved into one table in `assignMembers`, which removed four `if` branches. The branch buttons are built from `LAG_BRANCHES`, so their labels are defined once.
+
+## Decision: presenter controls and a step card for the room
+
+Play suits a demo loop, but in a meeting the presenter talks over each step and the room asks to go back. Next step already existed. Three things were missing: going back, jumping to a step, and an explanation next to the picture. The step text lived in the Infra row near the bottom of the page.
+
+- **Navigation is manual by default; Play is optional.** Next step and the timer share one path. Back, Next step, the numbered step buttons, and the keyboard all call one `goToStep`, which stops Play first, so the timer never moves the step out from under the presenter.
+- **The keyboard covers presentation clickers.** Clickers send Right/Left arrows or Page Down/Page Up, so all four keys step, and Home and End jump to the first and last step. Keys only act while a stepped story is open. They are ignored with a modifier held or inside a form field. Space is left alone, because it already activates the focused button, and stepping on Space would move twice.
+- **One card, three lines.**
+  - The card shows the step label, the title, what happens (the existing technical detail), and **Why it matters**.
+  - **Why it matters** is new text, one line per step, in plain language for the room. Each one says what the step means for the application or the operator, not how the step works.
+  - The model carries the line on each step (`why`) next to `title` and `detail`, so the step builders own the whole story and the page only renders it.
+- **No duplicated text on screen.** `brief()` now returns the step separately (`step: { label, title, detail, why }`), so the status line shows only the phase, such as "Primary elected. Majority writes stalled.". The card's title is not repeated there. The Infra row is hidden while the card is showing, because the card already carries that text. The card's left edge takes the phase color, so a stalled or rejected step reads as one at a glance.
+- **Tests.** Every step of Rolling upgrade and of the three lag branches has a title, a detail, and a "why" of 120 characters or fewer that differs from the detail. The failover stories have no card.
+
 ### Why the logic sits outside the page script
 
-`ha-model.js` is a small UMD file. The page calls it, and `node --test ha-model.test.cjs` covers the stories: one node down still writes, two-region majority loss rejects writes, a read node cannot rescue the voting region, a witness arbiter keeps an election and stalls majority writes, each single region of the 2-2-1 layout still writes, a bad write keeps quorum and damages every voting copy, the upgrade never loses quorum, elects once, and flips FCV last, and leaving any story through the manual controls keeps its voting count and fills every region. The DOM stays a view of that result.
+`ha-model.js` is a small UMD file. The page calls it, and `node --test ha-model.test.cjs` covers the stories: one node down still writes, two-region majority loss rejects writes, a read node cannot rescue the voting region, a witness arbiter keeps an election and stalls majority writes, each single region of the 2-2-1 layout still writes, a bad write keeps quorum and damages every voting copy, the upgrade never loses quorum, elects once, and flips FCV last, and leaving any story through the manual controls keeps its voting count and fills every region. For replication lag, the tests cover:
+
+- the oplog window equals size over churn;
+- a short outage replays with no resync and no election;
+- a member goes `RECOVERING` only once its lag passes the window;
+- a second failure during the resync stalls majority writes without losing the primary;
+- an initial sync longer than the window completes only after the source oplog grows.
+
+The DOM stays a view of that result.
