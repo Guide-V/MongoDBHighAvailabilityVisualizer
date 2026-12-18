@@ -520,3 +520,68 @@ test("scenario highlight follows the visible topology", () => {
     "lag"
   );
 });
+
+test("a shared cloud can remove quorum even when each region is survivable", () => {
+  const { nextFailures } = require("./ha-model");
+  const state = {
+    regionMode: "multi",
+    totalNodes: 5,
+    members: assignMembers(5, "multi", 3),
+    failedIndices: new Set(),
+  };
+  const rows = nextFailures(state, { 1: "Azure", 2: "AWS", 3: "AWS" });
+  assert.ok(rows.slice(0, 3).every((row) => row.phase === "writable"));
+  assert.deepEqual(rows.at(-1).lost, [2, 3, 4]);
+  assert.equal(rows.at(-1).phase, "no-primary");
+  const split = nextFailures(state, { 1: "Azure", 2: "AWS", 3: "GCP" });
+  assert.ok(split.every((row) => row.phase === "writable"));
+  assert.equal(state.failedIndices.size, 0);
+});
+
+test("zone projections include existing failures and exclude duplicate outages", () => {
+  const { nextFailures } = require("./ha-model");
+  const state = {
+    regionMode: "single",
+    totalNodes: 5,
+    members: assignMembers(5, "single", 2),
+    failedIndices: new Set([0, 3]),
+  };
+  const rows = nextFailures(state);
+  assert.deepEqual(rows[0].lost, []);
+  assert.equal(rows[1].votingUp, 1);
+  assert.equal(rows[2].phase, "no-primary");
+  assert.equal(rows[3].phase, "offline");
+  assert.deepEqual([...state.failedIndices], [0, 3]);
+});
+
+test("PSA projection separates data acknowledgments from voting quorum", () => {
+  const { nextFailures } = require("./ha-model");
+  const state = { regionMode: "multi", totalNodes: 3, members: assignMembers(3, "multi", 3, "psa") };
+  const [primary, secondary, witness] = nextFailures(state);
+  assert.equal(primary.votingUp, 2);
+  assert.equal(primary.ackersUp, 1);
+  assert.equal(secondary.phase, "majority-stalled");
+  assert.equal(witness.phase, "writable");
+  assert.equal(witness.ackersUp, 2);
+});
+
+test("the diagnostics and scenario guidance agree for every failure combination", () => {
+  const { availability, nextFailures } = require("./ha-model");
+  for (const scenario of SCENARIOS.filter((s) => !["upgrade", "lag"].includes(s.layout))) {
+    const { totalNodes, regionMode, regionCount, layout } = scenario;
+    const members = assignMembers(totalNodes, regionMode, regionCount, layout);
+    for (let mask = 0; mask < 2 ** members.length; mask++) {
+      const failedIndices = members.flatMap((_, i) => (mask & (1 << i) ? [i] : []));
+      const state = { ...scenario, members, failedIndices, nodeRegions: members.map((m) => m.region) };
+      const observed = availability(state);
+      assert.equal(observed.phase, brief(state).phase);
+      assert.ok(observed.ackersUp <= observed.votingUp);
+      for (const row of nextFailures(state)) {
+        assert.equal(
+          row.phase,
+          brief({ ...state, failedIndices: [...failedIndices, ...row.lost] }).phase,
+        );
+      }
+    }
+  }
+});

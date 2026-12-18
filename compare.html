@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MongoDB Resilience Lab</title>
+    <link rel="icon" href="img/mdb-database.png" />
+    <link rel="stylesheet" href="lab.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg width="23" height="34" viewBox="0 0 24 40" aria-hidden="true">
+            <path fill="#00ed64" d="M12 0C11 6-9 22 11 35l1 5 1-5C33 22 13 6 12 0" />
+            <path fill="#00684a" d="M12 9v29l2-9z" />
+          </svg>
+          <span>MongoDB</span><i></i>Resilience Lab
+        </div>
+        <nav>
+          <a href="index.html">Advanced</a><a href="compare.html" aria-current="page">Business impact</a>
+        </nav>
+        <span class="sim"><b></b> Simulated data</span>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="heading">
+        <h1>Compare failover</h1>
+        <button id="workload"><span data-icon="tune"></span><span id="loadText"></span></button>
+      </div>
+      <section class="toolbar" aria-label="Simulation controls">
+        <label for="fault">Outage</label>
+        <select id="fault"></select>
+        <button class="run" id="inject">
+          <span data-icon="bolt"></span><span id="action">Run outage</span>
+        </button>
+        <div class="transport">
+          <output id="clock">00:00</output>
+          <button id="pause" aria-label="Pause" title="Pause or play">
+            <span data-icon="pause"></span>
+          </button>
+          <button id="step" aria-label="Step one second" title="Step one second">
+            <span data-icon="step"></span>
+          </button>
+          <select id="speed" aria-label="Playback speed">
+            <option value="1">1×</option>
+            <option value="5">5×</option>
+            <option value="10">10×</option>
+          </select>
+          <button id="reset" title="Reset run"><span data-icon="reset"></span>Reset</button>
+        </div>
+      </section>
+      <div class="pair" id="cards"></div>
+      <section class="impact">
+        <div class="line">
+          <h2><span data-icon="chart"></span>Business impact</h2>
+          <button id="budget"></button>
+        </div>
+        <div id="insight"></div>
+        <div id="results"></div>
+        <details>
+          <summary>Simulation assumptions</summary>
+          <p id="assumptions"></p>
+          <p>
+            All members are eligible data-bearing voters. The first member starts as primary. Surviving
+            members can reach one another and the application. A replacement is chosen in list order.
+            Restoring a site returns its members immediately. Times are illustrative. Actual recovery
+            depends on elections, replication lag, network paths, drivers and application behavior.
+          </p>
+          <p>
+            Each second brings one batch of requests. During an interruption the application queues
+            requests up to the selected deadline. After reconnection it retries queued requests with
+            spare capacity equal to the incoming rate. Timeout outcomes need reconciliation. Exposure
+            counts delayed and timed-out value once. Estimated unrecovered value applies your percentage
+            only to timed-out requests. Neither figure measures data loss. The annual budget starts full
+            each run and uses 365 days.
+          </p>
+        </details>
+      </section>
+    </main>
+    <template id="card">
+      <article>
+        <div class="line title">
+          <div class="group">
+            <strong class="letter"></strong>
+            <h2></h2>
+          </div>
+          <button class="edit"><span data-icon="edit"></span>Edit</button>
+        </div>
+        <div class="drawing"></div>
+        <div class="state line"><strong role="status"></strong><span></span></div>
+        <div class="timeline"></div>
+        <div class="traffic">
+          <div class="line">
+            <h3></h3>
+            <small>Completed / sec</small>
+          </div>
+          <div class="line flow">
+            <button class="feed" title="Inspect requests"></button>
+            <div class="chart"></div>
+            <strong class="rate"></strong>
+          </div>
+          <div class="numbers"></div>
+        </div>
+      </article>
+    </template>
+    <dialog id="log" aria-labelledby="logTitle">
+      <form method="dialog">
+        <div class="line">
+          <h2 id="logTitle"></h2>
+          <button aria-label="Close">✕</button>
+        </div>
+        <p id="logText"></p>
+        <table>
+          <thead>
+            <tr>
+              <th>Arrival</th>
+              <th>Request</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="batches"></tbody>
+        </table>
+      </form>
+    </dialog>
+    <dialog id="dialog" aria-labelledby="dialogTitle">
+      <form id="settings">
+        <div class="line">
+          <h2 id="dialogTitle"></h2>
+          <button type="button" id="close" aria-label="Close">✕</button>
+        </div>
+        <div id="fields"></div>
+        <footer>
+          <button type="button" id="cancel">Cancel</button><button class="run">Apply &amp; reset</button>
+        </footer>
+      </form>
+    </dialog>
+    <script src="ha-model.js"></script>
+    <script src="lab-model.js"></script>
+    <script src="lab.js"></script>
+  </body>
+</html>

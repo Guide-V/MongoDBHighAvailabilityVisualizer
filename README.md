@@ -1,10 +1,19 @@
 # MongoDB Resilience Lab
 
-A browser-only high availability simulator. Compare two replica sets under the same outage, follow application requests through failover and estimate business impact. All activity is synthetic. No Atlas account, build step or database connection is required.
+Explore replica set failure domains, election quorum, write durability and recovery in a browser. All activity is synthetic. No Atlas account, build step or database connection is required.
 
-Open **index.html** directly or run `python3 -m http.server 8080` from this directory and visit [localhost:8080](http://localhost:8080). Choose **Advanced** for the eight original scenarios.
+Open **index.html** directly or run `python3 -m http.server 8080` from this directory and visit [localhost:8080](http://localhost:8080). **Advanced** opens by default. **Business impact** opens the separate two-deployment comparison in `compare.html`.
 
-## Two-minute customer walkthrough
+## Architecture and DBA walkthrough
+
+1. Start with **Survive a region**. Five voting members span three regions. Ask which single region can stop majority writes. Each row in **Next failure** projects one additional loss from the current state.
+2. Choose **Fail** beside AWS. Region 2 and Region 3 share a provider. Their simultaneous loss leaves two votes. Reset, open **Map clouds**, move Region 3 to GCP and repeat the AWS failure. Now three votes remain. These provider names illustrate shared failure domains and do not validate a specific Atlas configuration.
+3. Switch to **Two regions + arbiter**. Fail a data region. Compare the two remaining election votes with the single eligible acknowledger. Restore the region and lose the witness instead.
+4. Choose **Replication lag**, then **Long outage**. Step through the second failure during initial sync. Use the independent calculator to explore how sustained oplog generation affects the replay and sync windows.
+
+The technical view shows steady states after elections, with reachable, mutually connected surviving members. The simulator keeps a surviving primary when quorum remains and uses deterministic candidate selection on loss. A recovered member rejoins immediately outside the scripted walkthroughs. The single-region view distributes members across zones A, B and C. Cloud assignments apply to entire sites and persist until reload. **Independent** excludes a site from shared-provider outages. **Reset** clears failures while retaining the design. Business impact settings are separate.
+
+## Business impact walkthrough
 
 1. Set the workload, request rate, average value and currency with the top-right button. Use the default 1,000 transfers per second for a quick demo.
 2. Leave **Region · Singapore** selected and click **Run outage**. Both deployments have five voting members. A loses three and cannot elect a primary. B loses two and has the three votes it needs.
@@ -15,7 +24,7 @@ Open **index.html** directly or run `python3 -m http.server 8080` from this dire
 
 ## How to interpret the numbers
 
-- The simulator uses the majority function from `ha-model.js`. All V2 members are assumed current, data-bearing, voting and eligible for election. Node 1 starts as primary. The first surviving candidate wins after the configured interval. The model assumes application connectivity to survivors and immediate member rejoin on restore.
+- The simulator uses the majority function from `ha-model.js`. All members in Business impact are assumed current, data-bearing, voting and eligible for election. Node 1 starts as primary. The first surviving candidate wins after the configured interval. The model assumes application connectivity to survivors and immediate member rejoin on restore.
 - Playback is in one-second batches. The clock restarts at injection. Completed requests include pre-outage traffic. App downtime runs until writes resume, including driver discovery. The throughput line shows the current service rate over a 40-second window with a steady baseline.
 - The simulated application buffers one batch per second up to its deadline and retries with 100% spare capacity after reconnecting. This is an illustrative application policy, not a driver guarantee. A timed-out operation requires reconciliation.
 - Exposure is affected requests multiplied by average value. Estimated unrecovered value is timed-out requests multiplied by average value and the assumed unrecovered share. Neither is evidence of lost data or actual lost revenue. The downtime budget is 365 days multiplied by the allowed unavailable fraction, less this run's interruption.
@@ -32,7 +41,7 @@ Run both test suites with `node --test *.test.cjs`.
 4. **Two regions + arbiter.** One data-bearing member in each region, and an arbiter in its own witness site. Fail either data region and an election still completes. Majority writes stall, because the arbiter votes and stores no data. The implicit default write concern in this layout is `w:1`, so an application that does not ask for `w:majority` keeps getting acknowledgments while the commit point stalls. Fail the witness and both data members still accept majority writes. Putting the arbiter inside one of the two regions makes that region fatal again.
 5. **Survive a region.** 5 voting members across 3 regions (2, 2, and 1). Fail any one region and writes continue, including majority writes.
 6. **Bad write.** The Survive a region layout, plus a delayed non-voting member and a backup outside the set. Click **Corrupt data**. Quorum stays intact, the primary keeps accepting writes, and every voting copy is damaged. Only the delayed member and the point-in-time backup still hold the earlier data. Recovery is a person, not an election.
-7. **Rolling upgrade.** 3 members, one per zone, going from 8.0 to 9.0. The steps walk the roll: each secondary restarts on the new binary and rejoins, the primary steps down to an upgraded secondary, the old primary restarts, and only then does `setFeatureCompatibilityVersion` flip (with `confirm: true`). Writes are available at every step. Before the flip, the documented downgrade rolls binaries back to 8.0 with no restore. After it, going back means lowering FCV and removing every persisted 9.0-only feature first. The FCV flip is the point of no easy return, so it comes last.
+7. **Rolling upgrade.** 3 members, one per zone, going from 8.0 to 9.0. The steps walk the roll: each secondary restarts on the new binary and rejoins, the primary steps down to an upgraded secondary, the old primary restarts, and only then does `setFeatureCompatibilityVersion` flip (with `confirm: true`). The view shows settled states. A primary step-down can briefly interrupt writes. Before the flip, the documented downgrade rolls binaries back to 8.0 with no restore. After it, going back means lowering FCV and removing every persisted 9.0-only feature first. The FCV flip is the point of no easy return, so it comes last.
 8. **Replication lag.** 3 members, one per zone, with a 50 GB oplog and 2 GB/h of oplog churn, so the oplog window is 25 h. An initial sync takes 8 h. A gauge under the picture shows the window, the lagging member's lag or its initial sync progress, and the headroom left. Pick a branch, then step through it:
    - **Short outage (6 h).** The Zone C secondary goes down and comes back inside the window. It replays the oplog and catches up. Nobody acts.
    - **Long outage (30 h).** Headroom reaches 0 and Zone C returns too stale, in `RECOVERING`. The operator empties its `dbPath` and it runs a logical initial sync (`STARTUP2`) from the primary. Zone B fails during the resync: the primary stays, because the resyncing member still votes, but `w:majority` stalls, because that member cannot acknowledge writes. Zone B returns, the sync completes, and Zone C is a secondary again. An oplog over 60 GB would have made this a replay.
@@ -77,4 +86,4 @@ node --test ha-model.test.cjs
 
 ### Out of scope
 
-Advanced mode does not visualize sharded clusters, dedicated search nodes, or analytics nodes. Region labels are generic. It does not estimate cross-region latency or cost, and it does not animate a restore. The replication lag story uses preset numbers, not a calculator, and does not cover flow control or `maxStalenessSeconds`.
+Advanced mode does not visualize sharded clusters, dedicated search nodes, or analytics nodes. Region labels are generic. It does not estimate cross-region latency or cost, and it does not animate a restore. The replication lag story uses presets independently of the sizing calculator and does not cover flow control or `maxStalenessSeconds`.

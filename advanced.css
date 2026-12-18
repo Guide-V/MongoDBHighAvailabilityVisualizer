@@ -1,0 +1,459 @@
+body {
+  --viz-size: min(78vw, 345px);
+  --control-font-size: 14px;
+  --control-padding-x: 10px;
+  --control-padding-y: 7px;
+  --line: color-mix(in srgb, var(--tagline-color) 25%, var(--page-background));
+  --soft: color-mix(in srgb, var(--tagline-color) 6%, var(--page-background));
+  --red: color-mix(in srgb, #f33552 75%, var(--dark-text));
+  background: var(--soft);
+  padding: 0;
+  font-variant-numeric: tabular-nums;
+}
+main {
+  width: min(1240px, 96%);
+}
+.mast {
+  background: #001e2b;
+  color: white;
+  display: flex;
+  align-items: center;
+  gap: 38px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0 max(2%, calc(50% - 620px));
+}
+.mast strong {
+  font:
+    24px Georgia,
+    serif;
+  letter-spacing: -0.7px;
+}
+.mast strong span {
+  font: 16px system-ui;
+  border-left: 1px solid #55717d;
+  padding-left: 12px;
+  margin-left: 10px;
+}
+.mast nav {
+  display: flex;
+  gap: 20px;
+}
+.mast a {
+  color: #cfdee4;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 18px 0;
+  border-bottom: 3px solid transparent;
+  text-decoration: none;
+}
+.mast a[aria-current],
+.mast a:hover {
+  border-color: #00ed64;
+  color: white;
+}
+.mast small {
+  margin-left: auto;
+  color: #c4d8e0;
+}
+.mast small:before {
+  content: "●";
+  color: #00ed64;
+  margin-right: 7px;
+}
+h1 {
+  font:
+    normal 32px Georgia,
+    serif;
+  letter-spacing: -0.8px;
+  margin: 16px 0;
+  text-align: left;
+}
+.controls,
+.panel,
+.insight {
+  background: var(--page-background);
+  border: 1px solid var(--line);
+  box-sizing: border-box;
+  border-radius: 12px;
+  padding: 16px;
+}
+.controls {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.control-group {
+  grid-column: 1/-1;
+  justify-content: flex-start;
+  gap: 10px 24px;
+}
+.control-subgroup,
+.control-subgroup.story-controls {
+  justify-content: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.control-subgroup > span:first-child,
+.toggle-label {
+  font-size: 13px;
+  color: var(--tagline-color);
+  font-weight: 600;
+}
+.control-group:first-child {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.control-group:nth-child(2) {
+  grid-column: 1;
+  grid-row: 2;
+}
+.control-group:last-child {
+  grid-column: 2;
+  grid-row: 2;
+  width: auto;
+  gap: 14px;
+}
+.controls button:not(.active, :hover, .outage) {
+  border-color: var(--line);
+  color: var(--dark-text);
+}
+.controls button.region-toggle.outage {
+  background: var(--red);
+  color: var(--page-background);
+  border-color: var(--red);
+}
+#region-3-gold-star {
+  display: none;
+}
+.workspace {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: start;
+  gap: 14px;
+}
+.panel {
+  min-width: 0;
+  padding: 18px;
+}
+.panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.panel-heading > span,
+.diagnostics p {
+  color: var(--tagline-color);
+  font-size: 13px;
+  line-height: 1.45;
+  margin: 5px 0;
+}
+.panel h2 {
+  font-size: 17px;
+  letter-spacing: -0.3px;
+  margin: 0;
+}
+.topology {
+  align-self: stretch;
+}
+#status-text {
+  margin: 12px 0;
+  font-size: 17px;
+  padding: 10px;
+  border-radius: 7px;
+  background: var(--soft);
+}
+#status-text[data-phase="no-primary"],
+#status-text[data-phase="offline"],
+.bad {
+  color: var(--red);
+}
+.good {
+  color: var(--control-accent);
+}
+.warn {
+  color: var(--warning-color);
+}
+.node .label.secondary {
+  color: var(--tagline-color);
+}
+.node .label {
+  margin: 4px 0 0;
+}
+.node .region-label,
+.node .sublabel {
+  font-size: 12px;
+}
+.node[role="button"]:focus-visible {
+  outline: 2px solid var(--control-accent);
+  border-radius: 6px;
+}
+.node.failed .label {
+  text-decoration: line-through;
+}
+.region-row-label {
+  font-size: 14px;
+}
+.region-row-spacer,
+.region-row-label {
+  margin-inline: 6px;
+}
+.region-row-nodes {
+  gap: 10px;
+}
+.topology .visualization-wrapper {
+  margin: 8px auto;
+}
+.topology .oplog-gauge,
+.topology .step-card {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 14px 0 0;
+}
+#health {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin: 12px 0;
+}
+#health section {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#health span {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tagline-color);
+}
+#health b {
+  font-size: 24px;
+  display: block;
+  margin: 3px 0 8px;
+}
+#health div {
+  display: flex;
+  gap: 4px;
+}
+#health i {
+  height: 6px;
+  background: var(--line);
+  flex: 1;
+  border-radius: 2px;
+}
+#health .filled {
+  background: currentColor;
+}
+#diagnosis {
+  font-size: 14px;
+  color: var(--dark-text);
+  background: var(--soft);
+  padding: 10px;
+  border-radius: 6px;
+  margin-bottom: 14px;
+}
+.diagnostics table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+  margin: 8px 0 14px;
+  text-align: left;
+}
+.diagnostics th,
+.diagnostics td {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.diagnostics th {
+  font-size: 12px;
+  color: var(--tagline-color);
+  font-weight: 600;
+}
+.diagnostics td:first-child,
+.diagnostics td.good,
+.diagnostics td.bad {
+  font-weight: 600;
+}
+.diagnostics button,
+.diagnostics select,
+.diagnostics input {
+  color: var(--dark-text);
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--page-background);
+  padding: 5px 8px;
+  font: inherit;
+}
+.diagnostics button {
+  font-size: 13px;
+  color: var(--control-accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+.diagnostics button:hover {
+  background: var(--soft);
+}
+#projections button:hover {
+  color: var(--red);
+  border-color: var(--red);
+}
+#projections td {
+  padding-block: 3px;
+}
+#mapping:not([hidden]),
+#oplog-inputs {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.diagnostics label {
+  font-size: 13px;
+  color: var(--tagline-color);
+  flex: 1;
+  min-width: 95px;
+}
+.diagnostics select,
+.diagnostics input {
+  box-sizing: border-box;
+  margin-top: 5px;
+  width: 100%;
+}
+#sizing {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+#sizing summary {
+  cursor: pointer;
+  color: var(--control-accent);
+  font-weight: 600;
+}
+.insight {
+  width: 100%;
+  margin: 14px auto;
+}
+.insight-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 24px;
+}
+.insight-grid dd {
+  font-size: 14px;
+}
+footer {
+  padding: 20px 0;
+}
+@media (max-width: 1150px) {
+  .control-group:nth-child(2),
+  .control-group:last-child {
+    grid-column: 1/-1;
+    grid-row: auto;
+  }
+  .control-group:last-child {
+    justify-content: flex-start;
+  }
+  body {
+    --viz-size: min(75vw, 315px);
+  }
+}
+@media (max-width: 910px) {
+  .workspace,
+  .insight-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mast {
+    gap: 18px;
+  }
+  .panel {
+    padding: 12px;
+  }
+  .controls {
+    display: flex;
+    align-items: stretch;
+    padding: 10px;
+  }
+  .mast small {
+    display: none;
+  }
+}
+@media (max-width: 650px) {
+  .mast {
+    flex-wrap: wrap;
+    padding-top: 12px;
+    gap: 4px;
+  }
+  .mast nav {
+    width: 100%;
+  }
+  .mast a {
+    padding: 10px 0;
+  }
+  h1 {
+    font-size: 25px;
+  }
+  .panel-heading {
+    flex-wrap: wrap;
+  }
+  .insight-grid > div {
+    grid-template-columns: 1fr;
+  }
+  .diagnostics td,
+  .diagnostics th {
+    font-size: 12px;
+  }
+  .control-subgroup > span:first-child {
+    width: 100%;
+  }
+  .control-subgroup {
+    max-width: 100%;
+  }
+  #health section {
+    padding: 7px;
+  }
+}
+.region-row-label small {
+  display: block;
+  color: var(--tagline-color);
+  font-size: 12px;
+  margin-top: 4px;
+}
+.node .number {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  color: var(--tagline-color);
+  font: 600 11px monospace;
+}
+#operator {
+  margin-top: 18px;
+  padding: 14px;
+  border-radius: 8px;
+  background: var(--soft);
+}
+#operator p {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+#operator p:last-child {
+  color: var(--tagline-color);
+}
+#status-text[data-phase="majority-stalled"],
+#status-text[data-phase="corrupted"] {
+  color: var(--warning-color);
+}
+.controls button {
+  transition: none;
+}
+
+/* In interactive scenarios the topology panel already includes these two lines. */
+main:has(#operator:not([hidden])) .insight-grid > div:has(#insight-reads),
+main:has(#operator:not([hidden])) #insight-infra-row {
+  display: none;
+}

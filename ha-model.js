@@ -39,7 +39,7 @@
   const DELAY_LABEL = "1 h";
   const ZONES = Object.freeze(["A", "B", "C"]);
   const MANUAL_SIZES = Object.freeze([3, 5, 7]);
-  const ELECTION_RTO = "RTO is an election, typically 12 seconds or less with default settings.";
+  const ELECTION_RTO = "Primary loss requires an election. Application RTO also depends on discovery and request deadlines.";
   const OPLOG = Object.freeze({ sizeGB: 50, churnGBPerHour: 2, initialSyncHours: 8 });
   const LAG_BRANCHES = Object.freeze([
     Object.freeze({ id: "short", label: "Short outage (6 h)", name: "Short outage", outageHours: 6 }),
@@ -327,7 +327,7 @@
     push(
       "Step down the primary",
       `rs.stepDown() on the ${UPGRADE.from} primary in Zone ${zones[oldPrimary]}. The ${UPGRADE.to} secondary in Zone ${zones[primary]} wins the election in seconds. Retryable writes resend the one write that was in flight. No acknowledged write is lost.`,
-      "The only election in the whole upgrade is planned, short, and hidden from users by retryable writes.",
+      "The step-down can interrupt writes. Test whether eligible retries fit the application deadline.",
       []
     );
     push(
@@ -647,9 +647,9 @@
     const layout = state.layout || "data";
     if (layout === "upgrade") {
       return {
-        objective: "Zero write-outage maintenance. Binary upgrade and patching roll one member at a time.",
+        objective: "Minimize interruptions during maintenance. Binary upgrade and patching roll one member at a time.",
         rpoRto:
-          "RPO 0. Secondary restarts cost no writes. The primary step-down costs one election, typically seconds, and retryable writes hide it from users.",
+          "RPO 0 for majority-committed writes across a normal election. Step-down can pause writes until the driver discovers a new primary.",
         actor:
           "An operator runs the roll, or Atlas automates it. The application needs retryable writes and a driver that follows elections.",
       };
@@ -708,7 +708,7 @@
     return {
       objective: "Availability when the smaller region fails. The majority region is a single point of failure for writes.",
       rpoRto:
-        "Smaller region lost: RPO about 0, RTO an election. Majority region lost: no automatic path. RPO and RTO are those of a backup restore, or of a forced reconfiguration that accepts possible data loss.",
+        "Smaller region lost: majority-committed writes survive. No election is needed if the primary remains reachable. Majority region lost: no automatic path. RPO and RTO are those of a backup restore, or of a forced reconfiguration that accepts possible data loss.",
       actor: "The replica set for the smaller region. A person for the majority region.",
     };
   }
@@ -822,7 +822,7 @@
     const headcount = regionHeadcount(regions);
     const survivable = regionsThatKeepMajority(regions);
     if (survivable.length === headcount.length) {
-      return "Fail any one region. A majority of voting members remains, and the primary is placed in the lowest-numbered healthy region.";
+      return "Any single region can fail. A surviving primary stays in place. If it fails, the simulation elects the first eligible survivor.";
     }
 
     const fatalLabel = headcount
@@ -870,24 +870,25 @@
     return `Writes continue when ${surviveText} is lost. Losing ${fatalText} leaves fewer voting members than a majority, so writes stop until that region returns.`;
   }
 
-  function brief(state) {
+  function canAcknowledge(member, down, replState) {
+    return member.kind === "data" && !down && !NON_ACK_STATES.includes(replState);
+  }
+
+  function availability(state) {
     const failed = toFailedSet(state.failedIndices);
     const members = membersOf(state);
     const failedCount = failed.size;
     const votingTotal = members.filter(isVoting).length;
     const votingUp = members.filter((member, index) => isVoting(member) && !failed.has(index)).length;
     const votesNeeded = majority(votingTotal);
-    const hasArbiter = members.some((member) => member.kind === "arbiter");
-    const nonVoting = members.length - votingTotal;
     const dataVotersUp = members.filter(
       (member, index) => member.kind === "data" && !failed.has(index)
     ).length;
     const step = currentStep(state);
     const replStates = step && step.states ? step.states : [];
-    const notAcknowledging = replStates.filter((replState) => NON_ACK_STATES.includes(replState));
     const ackersUp = members.filter(
       (member, index) =>
-        member.kind === "data" && !failed.has(index) && !NON_ACK_STATES.includes(replStates[index])
+        canAcknowledge(member, failed.has(index), replStates[index])
     ).length;
 
     let phase = "writable";
@@ -896,7 +897,44 @@
     else if (ackersUp < votesNeeded) phase = "majority-stalled";
     else if (state.corrupted) phase = "corrupted";
 
-    const health = { phase, votingUp, votingTotal, votesNeeded, failedCount, dataVotersUp };
+    return { phase, votingUp, votingTotal, votesNeeded, failedCount, dataVotersUp, ackersUp };
+  }
+
+  // Each row independently adds a failure to the current incident.
+  function nextFailures(state, providers = {}) {
+    if (state.playback) return [];
+    const members = membersOf(state);
+    const zones = assignZones(members.length);
+    const groups = new Map();
+    function add(label, index) {
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push(index);
+    }
+    members.forEach((member, i) => {
+      if (state.regionMode === "single") add("Zone " + zones[i], i);
+      else add(member.kind === "arbiter" ? "Witness" : "Region " + member.region, i);
+    });
+    if (state.regionMode === "single") groups.set("Whole region", members.map((_, i) => i));
+    else members.forEach((member,i) => {
+      if (providers[member.region]) add(providers[member.region], i);
+    });
+    const failed = toFailedSet(state.failedIndices);
+    return [...groups].map(([label, indices]) => {
+      const lost = indices.filter(i => !failed.has(i));
+      const remaining = availability({ ...state, failedIndices: new Set([...failed, ...lost]) });
+      return { label, lost, ...remaining };
+    });
+  }
+
+  function brief(state) {
+    const health = availability(state);
+    const { phase, votingUp, votingTotal, votesNeeded, dataVotersUp, ackersUp } = health;
+    const failed = toFailedSet(state.failedIndices);
+    const members = membersOf(state);
+    const nonVoting = members.length - votingTotal;
+    const hasArbiter = members.some(member => member.kind === "arbiter");
+    const step = currentStep(state);
+    const notAcknowledging = (step?.states || []).filter(s => NON_ACK_STATES.includes(s));
 
     const quorumParts = [`${votingUp} of ${votingTotal} voting members up. Majority is ${votesNeeded}.`];
     if (hasArbiter) quorumParts.push(`Data-bearing voters up: ${dataVotersUp}.`);
@@ -940,6 +978,9 @@
   }
 
   return {
+    canAcknowledge,
+    availability,
+    nextFailures,
     SCENARIOS,
     UPGRADE,
     DELAY_LABEL,
